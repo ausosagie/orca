@@ -16,10 +16,15 @@ type Speed struct {
 	LoadTime        time.Duration
 }
 
-// MeasureSpeed times the model on a short prompt, loading it first if needed.
-// LoadTime is only realistic if the model wasn't already loaded. Models read
-// long prompts more slowly, so TokensPerSecond is optimistic for those.
+// MeasureSpeed times how long the model takes to load and to read a short prompt.
+// Models read long prompts more slowly, so TokensPerSecond is optimistic for
+// those.
 func (c *Client) MeasureSpeed(ctx context.Context, model string) (Speed, error) {
+	// If the model is already loaded, unload it so that loading can be timed.
+	unload := map[string]any{"model": model, "keep_alive": 0}
+	if err := c.call(ctx, http.MethodPost, "/api/generate", unload, nil); err != nil {
+		return Speed{}, fmt.Errorf("unload %q: %w", model, err)
+	}
 	req := map[string]any{
 		"model":   model,
 		"prompt":  randomPrompt(500),

@@ -210,7 +210,7 @@ func TestBatchRequestStaysLocal(t *testing.T) {
 		anthropic, ollama := newFakeProvider(t), newFakeProvider(t)
 		orca := startOrca(t, anthropic.url, ollama.url, true)
 
-		resp, _ := post(t, orca+path, `{"model":"orca/batch","Model":"claude-opus-5-6","temperature":0.5}`, map[string]string{"X-Api-Key": "secret"})
+		resp, _ := post(t, orca+path, `{"model":"orca/batch","Model":"claude-opus-5-6","temperature":0.5}`, map[string]string{"X-Api-Key": "secret", "Cookie": "session=secret"})
 
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("POST %s: status = %d, want %d", path, resp.StatusCode, http.StatusOK)
@@ -237,7 +237,7 @@ func TestBatchRequestStaysLocal(t *testing.T) {
 		if want := (fields{Model: "local", Temperature: 0.5}); got != want {
 			t.Errorf("POST %s: forwarded fields = %+v, want %+v", path, got, want)
 		}
-		for _, name := range []string{"Authorization", "X-Api-Key"} {
+		for _, name := range []string{"Authorization", "X-Api-Key", "Cookie"} {
 			if h := requests[0].header.Get(name); h != "" {
 				t.Errorf("POST %s: Ollama received %s = %q, want it removed", path, name, h)
 			}

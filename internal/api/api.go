@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -23,10 +24,6 @@ import (
 )
 
 const (
-	// claudePrefix starts the name of every model that Anthropic serves. Orca
-	// refuses names it doesn't recognize, so that a mistyped local model never
-	// sends a private prompt to the cloud.
-	claudePrefix = "claude-"
 	// destinationHeader tells the app which model answered.
 	destinationHeader = "X-Orca-Destination"
 	// classHeader is Claude Code's label for the kind of request.
@@ -120,6 +117,11 @@ func (s *Server) MeasureLocalModels(ctx context.Context) error {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := checkSender(r); err != nil {
+		s.logger.Warn("Refused a request", "reason", err)
+		writeError(w, r, http.StatusForbidden, err.Error())
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -151,9 +153,9 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 	switch {
 	case model == router.BatchModel:
 		s.sendToOllama(w, r, app, body)
-	case strings.HasPrefix(model, claudePrefix):
+	case isClaudeModel(model):
 		if !app.AllowCloud {
-			writeLocalOnlyError(w, r, app, model)
+			s.refuseCloud(w, r, app, model)
 			return
 		}
 		if s.answerFast(w, r, body, model) {
@@ -176,12 +178,12 @@ func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request, app ke
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !strings.HasPrefix(model, claudePrefix) {
+	if !isClaudeModel(model) {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("token counting is not available for %q", model))
 		return
 	}
 	if !app.AllowCloud {
-		writeLocalOnlyError(w, r, app, model)
+		s.refuseCloud(w, r, app, model)
 		return
 	}
 	s.sendToAnthropic(w, r, app)
@@ -235,6 +237,13 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, body []byte,
 	return true
 }
 
+// refuseCloud tells a local-only app that it can't use a cloud model. It is also
+// logged, because apps often report it as a problem with signing in.
+func (s *Server) refuseCloud(w http.ResponseWriter, r *http.Request, app keys.App, model string) {
+	s.logger.Warn("Refused a cloud model", "app", app.Name, "model", model, "reason", "app is local-only")
+	writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only and %q is a cloud model, available: %s", app.Name, model, router.BatchModel))
+}
+
 // sendToAnthropic forwards a request as received, except that Orca's own API key
 // is added if the app has an Orca key and sent no other credential.
 func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app keys.App) {
@@ -269,6 +278,10 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 		writeError(w, r, http.StatusBadGateway, "local model unavailable: "+err.Error())
 		return
 	}
+	if err := checkLocalRequest(body); err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
 	promptTokens := estimatedTokens(body)
 	maxTokens := router.LocalModel{ContextTokens: contextTokens}.MaxPromptTokens()
 	if promptTokens > maxTokens {
@@ -297,6 +310,11 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// An app that follows a redirect would send its prompt and Orca key
+			// to an address that Orca hasn't checked.
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				return fmt.Errorf("unexpected redirect: %s", resp.Status)
+			}
 			resp.Header.Set(destinationHeader, destination)
 			return nil
 		},
@@ -384,52 +402,43 @@ func withModel(body []byte, model string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-// isTextOnly reports whether a request in Anthropic's format has nothing but
-// text in it. Tools and connected servers are excluded because local models may
-// not support them, and because their settings can contain credentials.
-func isTextOnly(body []byte) bool {
-	var req struct {
-		Tools      []json.RawMessage `json:"tools"`
-		MCPServers []json.RawMessage `json:"mcp_servers"`
-		Messages   []struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return false
-	}
-	if len(req.Tools) > 0 || len(req.MCPServers) > 0 {
-		return false
-	}
-	for _, message := range req.Messages {
-		var text string
-		if err := json.Unmarshal(message.Content, &text); err == nil {
-			continue // content can be a plain string instead of blocks
-		}
-		var blocks []struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(message.Content, &blocks); err != nil {
-			return false
-		}
-		for _, block := range blocks {
-			if block.Type != "text" {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// estimatedTokens returns a deliberately high guess at a request's size. English
-// text averages about four bytes per token, but code and other languages use
-// fewer.
-func estimatedTokens(body []byte) int {
-	return len(body) / 3
+// isClaudeModel reports whether Anthropic serves a model. Orca refuses names it
+// doesn't recognize, so that a mistyped local model never sends a private prompt
+// to the cloud. Colons and slashes appear only in the names of Ollama models,
+// such as "claude-style:8b".
+func isClaudeModel(model string) bool {
+	return strings.HasPrefix(model, "claude-") && !strings.ContainsAny(model, ":/")
 }
 
 // usesClaudeLogin reports whether a request is signed in with a Claude account.
-// Those requests carry an OAuth beta value.
+// Those requests carry an OAuth beta value, and a token that starts differently
+// from an API key.
 func usesClaudeLogin(h http.Header) bool {
+	credentials := append(h.Values("Authorization"), h.Values("X-Api-Key")...)
+	if strings.Contains(strings.Join(credentials, " "), "sk-ant-oat") {
+		return true
+	}
 	return hasValue(h, "Authorization") && strings.Contains(strings.Join(h.Values("Anthropic-Beta"), ","), "oauth")
+}
+
+// checkSender returns an error if a web page could have sent a request. Any site
+// the user visits can make their browser send requests to this device, either
+// openly or by giving its own name this device's address.
+func checkSender(r *http.Request) error {
+	if !IsThisDevice((&url.URL{Host: r.Host}).Hostname()) {
+		return fmt.Errorf("address %q is not allowed, connect to Orca at localhost or 127.0.0.1", r.Host)
+	}
+	for _, origin := range r.Header.Values("Origin") {
+		u, err := url.Parse(origin)
+		if err != nil || !IsThisDevice(u.Hostname()) {
+			return fmt.Errorf("requests from web pages are not allowed, and this one has the origin %q", origin)
+		}
+	}
+	return nil
+}
+
+// IsThisDevice reports whether a host name or IP address always means the device
+// that Orca runs on.
+func IsThisDevice(host string) bool {
+	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }

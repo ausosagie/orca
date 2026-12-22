@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -254,6 +255,34 @@ func TestFastRequestSkipsBusyModel(t *testing.T) {
 	}
 	if n := len(local.received()); n != 1 {
 		t.Errorf("Ollama received %d requests, want only the batch request", n)
+	}
+}
+
+func TestReloadCountsTowardsWait(t *testing.T) {
+	// The model takes 10s to load. Another app then loads it with a different
+	// context, so Ollama has to load it again.
+	var measured atomic.Bool
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/generate":
+			writeReply(t, w, `{"prompt_eval_count":500,"prompt_eval_duration":1000000000,"load_duration":10000000000}`)
+		case r.URL.Path == "/api/ps" && measured.Load():
+			writeReply(t, w, `{"models":[{"name":"local:latest","context_length":9000}]}`)
+		case r.URL.Path == "/api/ps":
+			writeReply(t, w, `{"models":[{"name":"local:latest","context_length":1000}]}`)
+		default:
+			t.Errorf("Ollama received a request for %s, want Claude to answer", r.URL.Path)
+		}
+	}))
+	t.Cleanup(ollama.Close)
+	anthropic := newFakeProvider(t)
+	orca := startFastOrca(t, anthropic, &fakeProvider{url: mustParseURL(t, ollama.URL)}, 5*time.Second)
+	measured.Store(true)
+
+	post(t, orca+"/v1/messages", titleRequest, map[string]string{classHeader: "auxiliary"})
+
+	if n := len(anthropic.received()); n != 1 {
+		t.Errorf("Anthropic received %d requests, want 1", n)
 	}
 }
 

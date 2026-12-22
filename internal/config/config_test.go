@@ -89,3 +89,11 @@ func TestApplyWithoutSettings(t *testing.T) {
 		t.Errorf("Apply(missing file) returned an error: %v", err)
 	}
 }
+
+func TestApplyRejectsUnreadableFile(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	// A directory can't be read as a file, even by an administrator.
+	if err := Apply(flags, t.TempDir()); err == nil {
+		t.Error("Apply with an unreadable file succeeded, want an error")
+	}
+}

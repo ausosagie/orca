@@ -52,12 +52,17 @@ func TestContextLength(t *testing.T) {
 	tests := []struct {
 		name          string
 		model         string
-		before, after string
-		wantLoads     int32
+		before, after string // loaded models before and after a load request
 	}{
-		{name: "already_loaded", model: "small:latest", before: modelLoaded},
-		{name: "name_without_tag", model: "small", before: modelLoaded},
-		{name: "loads_model_first", model: "small:latest", before: noModels, after: modelLoaded, wantLoads: 1},
+		{name: "not_loaded", model: "small:latest", before: noModels, after: modelLoaded},
+		{name: "name_without_tag", model: "small", before: noModels, after: modelLoaded},
+		{name: "name_in_capitals", model: "Small", before: noModels, after: modelLoaded},
+		{
+			name:   "loaded_by_another_app",
+			model:  "small:latest",
+			before: `{"models":[{"name":"small:latest","context_length":131072}]}`,
+			after:  modelLoaded,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -69,8 +74,8 @@ func TestContextLength(t *testing.T) {
 			if want := 4096; got != want {
 				t.Errorf("ContextLength(%q) = %d, want %d", test.model, got, want)
 			}
-			if n := loads.Load(); n != test.wantLoads {
-				t.Errorf("ContextLength(%q) sent %d load requests, want %d", test.model, n, test.wantLoads)
+			if n := loads.Load(); n != 1 {
+				t.Errorf("ContextLength(%q) sent %d load requests, want 1", test.model, n)
 			}
 		})
 	}
@@ -84,7 +89,7 @@ func TestContextLength_Errors(t *testing.T) {
 	}{
 		{name: "model_not_installed", before: noModels, after: noModels, loadStatus: http.StatusNotFound},
 		{name: "model_does_not_stay_loaded", before: noModels, after: noModels, loadStatus: http.StatusOK},
-		{name: "no_context_length", before: `{"models":[{"name":"small:latest"}]}`, loadStatus: http.StatusOK},
+		{name: "no_context_length", after: `{"models":[{"name":"small:latest"}]}`, loadStatus: http.StatusOK},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -140,7 +145,11 @@ func TestIsCloudModel(t *testing.T) {
 	}{
 		{model: "gemma4:cloud", want: true},
 		{model: "gpt-oss:120b-cloud", want: true},
+		{model: "gemma4:Cloud", want: true},
+		{model: "example.com:5000/gemma4:cloud", want: true},
+		{model: "cloud"},
 		{model: "llama3.1:latest"},
+		{model: "gemma4:cloud ", want: true},
 		{model: "llama3.1"},
 		{model: "cloud:latest"},
 	}

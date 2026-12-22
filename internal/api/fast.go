@@ -63,11 +63,18 @@ func (f *fastModel) state(ctx context.Context, busy bool) (router.LocalModel, er
 	if err != nil {
 		return router.LocalModel{}, err
 	}
-	if loaded {
-		m.ContextTokens = contextTokens
+	// If another app loaded the model with a different context, Ollama reloads it
+	// for Orca's request.
+	if loaded && contextTokens == m.ContextTokens {
 		m.LoadTime = 0
 	}
 	return m, nil
+}
+
+// localClient reports a redirect as a failure instead of following it, because the
+// new address might not be on this device.
+var localClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
 // localReply is a complete, checked reply that is ready to send to the app.
@@ -102,7 +109,7 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 		return nil, err
 	}
 	localReq.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(localReq)
+	resp, err := localClient.Do(localReq)
 	if err != nil {
 		return nil, err
 	}

@@ -28,18 +28,23 @@ func New(baseURL *url.URL) *Client {
 // IsCloudModel reports whether a model's name says that Ollama runs it on its own
 // cloud service, as in "gemma4:cloud" or "gpt-oss:120b-cloud".
 func IsCloudModel(model string) bool {
-	_, tag, _ := strings.Cut(model, ":")
+	// Like Ollama, this ignores case and uses the text after the last colon.
+	model = strings.TrimSpace(model)
+	i := strings.LastIndex(model, ":")
+	if i < 0 {
+		return false // there is no tag
+	}
+	tag := strings.ToLower(model[i+1:])
 	return tag == "cloud" || strings.HasSuffix(tag, "-cloud")
 }
 
-// ContextLength returns how many tokens the model can hold as currently loaded,
-// which can be far fewer than the model supports. It loads the model with
-// Ollama's default settings if needed, so the call may be slow.
+// ContextLength returns how many tokens the model can hold with Ollama's default
+// settings, which can be far fewer than the model supports. It loads the model
+// that way if needed, so the call may be slow.
 func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
-	if length, ok, err := c.LoadedContextLength(ctx, model); err != nil || ok {
-		return length, err
-	}
-	// A generate request without a prompt only loads the model.
+	// A generate request without a prompt only loads the model. It is sent even
+	// if the model is already loaded, because another app may have loaded it with
+	// a different context, and Ollama would reload it for Orca's next request.
 	if err := c.call(ctx, http.MethodPost, "/api/generate", map[string]any{"model": model}, nil); err != nil {
 		return 0, fmt.Errorf("load %q: %w", model, err)
 	}
@@ -53,8 +58,8 @@ func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
 	return length, nil
 }
 
-// LoadedContextLength is like ContextLength, but reports false instead of loading
-// the model.
+// LoadedContextLength returns how many tokens the model can hold as it is loaded
+// now. It reports false if the model isn't loaded.
 func (c *Client) LoadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
 	// Ollama lists models with a tag, even when they were requested without one.
 	if !strings.Contains(model, ":") {
@@ -70,7 +75,7 @@ func (c *Client) LoadedContextLength(ctx context.Context, model string) (length 
 		return 0, false, fmt.Errorf("list loaded models: %w", err)
 	}
 	for _, m := range resp.Models {
-		if m.Name != model {
+		if !strings.EqualFold(m.Name, model) { // Ollama ignores case in names
 			continue
 		}
 		if m.ContextLength <= 0 {

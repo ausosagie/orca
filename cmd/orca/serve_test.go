@@ -24,6 +24,40 @@ func TestServeRejectsCloudModels(t *testing.T) {
 	}
 }
 
+func TestServeRejectsUnsafeProviderSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		key     string
+		url     string
+		wantErr string
+	}{
+		{name: "orca_key_as_provider_key", key: "orca_secret", url: "https://api.anthropic.com", wantErr: "holds an Orca key"},
+		{name: "unencrypted", url: "http://api.anthropic.com", wantErr: "must start with https"},
+		{name: "unencrypted_on_this_device", url: "http://127.0.0.1:1", wantErr: "invalid port"}, // from -port=-1, so the address was accepted
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("ANTHROPIC_API_KEY", test.key)
+			err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-anthropic_url=" + test.url})
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("serve = %v, want an error containing %q", err, test.wantErr)
+			}
+			if test.key != "" && strings.Contains(err.Error(), test.key) {
+				t.Errorf("serve = %v, want an error without the key", err)
+			}
+		})
+	}
+}
+
+func TestServeRejectsOllamaElsewhere(t *testing.T) {
+	for _, address := range []string{"http://192.168.1.20:11434", "https://ollama.com"} {
+		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=" + address})
+		if err == nil || !strings.Contains(err.Error(), "must be on this device") {
+			t.Errorf("serve with Ollama at %s = %v, want an error that it must be on this device", address, err)
+		}
+	}
+}
+
 func TestServeReadsSettingsFile(t *testing.T) {
 	tests := []struct {
 		name     string

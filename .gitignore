@@ -4,6 +4,7 @@
 
 # Local settings, keys and data
 orca.yaml
+keys.json
 .env
 *.db
 *.db-*

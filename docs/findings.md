@@ -34,6 +34,10 @@ An earlier test of llama3.1 took 48 s for 8K tokens and 120 s for 16K. The tool 
 
 **Ollama silently cuts off long prompts.** With a 2,048-token context, a prompt of about 4,000 tokens returned a normal 200 reply, but the model had read only 1,027 tokens and had lost the start of the prompt. All three models load with a 32,768-token context by default on this Mac.
 
+**Token counts depend heavily on the content.** On llama3.1, English and code have about 4 bytes per token, JSON 1.9, tables of numbers 1.5 and spaced digits only 1.0. Orca first assumed 3 for everything, so a long table of numbers could pass its size check and be cut short. It now estimates from the content.
+
+**The loaded context size can change between requests.** After another app loaded llama3.1 with a 2,048-token context, a plain request made Ollama reload it with 32,768. The size reported beforehand is therefore not always the one used. Orca now loads the model with default settings before reading it.
+
 ## Claude Code's side requests on local models
 
 Added during Phase 1. The `auxiliary` request seen so far asks for a session title of two to five words, as JSON in a set format. The same request was sent through Orca with eight different session texts, with the model already loaded.
@@ -58,7 +62,7 @@ Added during Phase 1, with OpenClaw 2026.12.16, a new agent and an empty workspa
 | Summary, tools off and no workspace files | About 10 KB | Whole OpenClaw run took 26 s, using two model calls |
 
 - **Conversations are too slow for this Mac.** Caching didn't make the second turn faster.
-- **llama3.1 handles the tools badly.** Asked "What is 2+2?", it called the tool for asking the user a question. With tools off it still tried one, then gave a correct summary.
+- **llama3.1 handles the tools badly.** Asked "What is 2+2?", it called the tool for asking the user a question. With tools off, the backup summary was correct in 2 of 3 runs. In the third, the model wrote a made-up tool call instead.
 - **OpenClaw's setting for smaller local prompts barely helped.** The request shrank by 2%.
 - **OpenClaw doesn't label its requests**, unlike Claude Code. Orca can tell its uses apart only by app key and model name.
 

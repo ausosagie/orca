@@ -20,7 +20,7 @@ orca keys delete openclaw
 
 An app can send its key as its normal API key, or in an `X-Orca-Key` header if it also has its own credential for Anthropic. Orca removes the key before passing a request on.
 
-When an app sends no Anthropic credential, Orca uses its own. Set it before starting Orca:
+When an app has an Orca key and sends no Anthropic credential, Orca uses its own. Set it before starting Orca:
 
 ```sh
 export ANTHROPIC_API_KEY=...

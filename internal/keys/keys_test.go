@@ -74,6 +74,82 @@ func TestIdentifyRejectsDamagedFile(t *testing.T) {
 	}
 }
 
+func TestIdentifyRejectsUnreadableFile(t *testing.T) {
+	// A directory can't be read as a file, even by an administrator.
+	if app, err := NewStore(t.TempDir()).Identify(""); err == nil {
+		t.Errorf(`Identify("") with an unreadable key file = %+v, want an error`, app)
+	}
+}
+
+func TestCreateKeepsDamagedFile(t *testing.T) {
+	const damaged = `[{"name":"app"`
+	path := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(path, []byte(damaged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(path).Create("new", true); err == nil {
+		t.Error("Create with a damaged key file succeeded, want an error")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != damaged {
+		t.Errorf("Key file after Create = %q, want it unchanged: %q", got, damaged)
+	}
+}
+
+func TestIdentifyWhileKeysChange(t *testing.T) {
+	s := newTestStore(t)
+	key := mustCreate(t, s, "app", true)
+
+	changesDone := make(chan error, 1)
+	go func() {
+		// A second Store stands in for the "orca keys" command.
+		other := NewStore(s.path)
+		for range 200 {
+			if _, err := other.Create("temporary", true); err != nil {
+				changesDone <- err
+				return
+			}
+			if err := other.Delete("temporary"); err != nil {
+				changesDone <- err
+				return
+			}
+		}
+		changesDone <- nil
+	}()
+	for {
+		if _, err := s.Identify(key); err != nil {
+			t.Errorf("Identify while keys change returned an error: %v", err)
+			<-changesDone
+			return
+		}
+		select {
+		case err := <-changesDone:
+			if err != nil {
+				t.Errorf("Changing keys returned an error: %v", err)
+			}
+			return
+		default:
+		}
+	}
+}
+
+func TestIdentifyRejectsLostFile(t *testing.T) {
+	s := newTestStore(t)
+	key := mustCreate(t, s, "app", true)
+	if _, err := s.Identify(key); err != nil {
+		t.Fatalf("Identify returned an error: %v", err)
+	}
+	if err := os.Remove(s.path); err != nil {
+		t.Fatal(err)
+	}
+	if app, err := s.Identify(""); err == nil {
+		t.Errorf(`Identify("") after the key file was lost = %+v, want an error`, app)
+	}
+}
+
 func TestLostCloudSettingMeansLocalOnly(t *testing.T) {
 	s := newTestStore(t)
 	key := mustCreate(t, s, "app", true)

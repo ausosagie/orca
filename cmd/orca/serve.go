@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -11,11 +12,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ausosagie/orca/internal/api"
 	"github.com/ausosagie/orca/internal/config"
+	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
 )
 
@@ -50,9 +53,19 @@ func serve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid -anthropic_url: %w", err)
 	}
+	if anthropicAddress.Scheme != "https" && !api.IsThisDevice(anthropicAddress.Hostname()) {
+		return errors.New("invalid -anthropic_url: it must start with https://, so that prompts and keys are encrypted")
+	}
+	anthropicKey := os.Getenv("ANTHROPIC_API_KEY")
+	if strings.Contains(anthropicKey, keys.Prefix) {
+		return errors.New("ANTHROPIC_API_KEY holds an Orca key, set it to a key from Anthropic before starting Orca")
+	}
 	ollamaAddress, err := parseHTTPURL(*ollamaURL)
 	if err != nil {
 		return fmt.Errorf("invalid -ollama_url: %w", err)
+	}
+	if !api.IsThisDevice(ollamaAddress.Hostname()) {
+		return errors.New("invalid -ollama_url: it must be on this device, because local-only apps rely on that")
 	}
 
 	for _, model := range []string{*batchModel, *fastModel} {
@@ -82,7 +95,7 @@ func serve(args []string) error {
 		OllamaURL:          ollamaAddress,
 		BatchModel:         *batchModel,
 		Keys:               store,
-		AnthropicKey:       os.Getenv("ANTHROPIC_API_KEY"),
+		AnthropicKey:       anthropicKey,
 		Logger:             logger,
 		ForwardClaudeLogin: *forwardLogin,
 		FastModel:          *fastModel,
@@ -104,6 +117,9 @@ func serve(args []string) error {
 		serveErr <- server.Serve(listener)
 	}()
 	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "batch_model", *batchModel, "app_keys", len(apps))
+	if len(apps) == 0 {
+		logger.Warn("There are no app keys, so any program on this device can use Orca", "config_dir", *configDir)
+	}
 
 	// Measuring is slow, so requests are served in the meantime. It ends by
 	// itself, or when ctx is cancelled.

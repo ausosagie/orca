@@ -139,6 +139,20 @@ func TestOrcaKeyIsNotForwarded(t *testing.T) {
 			},
 			wantAPIKey: providerKey,
 		},
+		{
+			name: "in_both_credential_headers",
+			header: func(key string) map[string]string {
+				return map[string]string{"X-Api-Key": key, "Authorization": "Bearer " + key}
+			},
+			wantAPIKey: providerKey,
+		},
+		{
+			name: "app_has_its_own_api_key",
+			header: func(key string) map[string]string {
+				return map[string]string{keyHeader: key, "X-Api-Key": "app-key", "Authorization": ""}
+			},
+			wantAPIKey: "app-key",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,9 +36,14 @@ type App struct {
 
 // Store keeps apps in a file. It reads the file every time, so a running server
 // notices changes made by another command. Two commands that change the file at
-// the same moment can lose one of the changes.
+// the same moment can lose one of the changes. Apps and Identify are safe for
+// concurrent use.
 type Store struct {
 	path string
+	// found is set once the file has been read. If it then disappears, that is an
+	// error, and not a sign that no keys were created. Deleting the last key
+	// leaves an empty list in the file.
+	found atomic.Bool
 }
 
 // NewStore returns a Store that uses the file at path. The file is created with
@@ -46,15 +52,17 @@ func NewStore(path string) *Store {
 	return &Store{path: path}
 }
 
-// Apps returns every app that has a key, oldest first.
+// Apps returns every app that has a key, oldest first. A missing file means that
+// there are none, unless this Store has read the file before. Then it is an error.
 func (s *Store) Apps() ([]App, error) {
 	data, err := os.ReadFile(s.path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && !s.found.Load() {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	s.found.Store(true)
 	var apps []App
 	if err := json.Unmarshal(data, &apps); err != nil {
 		return nil, fmt.Errorf("read app keys from %s: %w", s.path, err)
