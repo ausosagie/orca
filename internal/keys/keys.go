@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"github.com/ausosagie/orca/internal/atomicfile"
 )
 
 // Prefix starts every key, so that Orca can tell its own keys from a provider's.
@@ -55,7 +57,7 @@ func NewStore(path string) *Store {
 // Apps returns every app that has a key, oldest first. A missing file means that
 // there are none, unless this Store has read the file before. Then it is an error.
 func (s *Store) Apps() ([]App, error) {
-	data, err := os.ReadFile(s.path)
+	data, err := atomicfile.Read(s.path)
 	if errors.Is(err, fs.ErrNotExist) && !s.found.Load() {
 		return nil, nil
 	}
@@ -135,29 +137,16 @@ func (s *Store) Delete(name string) error {
 }
 
 // save replaces the file in one step, so a running server never reads half of
-// it. Only the current user can read the result.
+// it.
 func (s *Store) save(apps []App) error {
 	data, err := json.MarshalIndent(apps, "", "  ")
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, "keys-*.tmp") // readable only by this user
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name()) // does nothing once the file has been renamed
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), s.path)
+	return atomicfile.Write(s.path, data)
 }
 
 func hashKey(key string) string {

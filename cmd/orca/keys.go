@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"text/tabwriter"
 
 	"github.com/ausosagie/orca/internal/keys"
@@ -109,7 +110,13 @@ func listApps(out io.Writer, store *keys.Store) error {
 // defaultConfigDir returns the directory for orca.yaml and the app keys, or "" if
 // the system doesn't say where settings belong.
 func defaultConfigDir() string {
-	base, err := os.UserConfigDir()
+	userDir := os.UserConfigDir
+	if runtime.GOOS == "windows" {
+		// Windows can copy the config directory to the user's other devices, and
+		// each would then spend the full limit. This one stays on the device.
+		userDir = os.UserCacheDir
+	}
+	base, err := userDir()
 	if err != nil {
 		return "" // openStore and checkConfigDir report this if no flag replaces it
 	}

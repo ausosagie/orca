@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ausosagie/orca/internal/atomicfile"
 	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/spending"
 )
@@ -206,7 +207,7 @@ func (o paidOrca) spent(t *testing.T) float64 {
 
 // readSpending is like spent, and can be called from any goroutine.
 func (o paidOrca) readSpending() (float64, error) {
-	data, err := os.ReadFile(o.spendingFile)
+	data, err := atomicfile.Read(o.spendingFile)
 	if err != nil {
 		return 0, err
 	}
@@ -842,7 +843,10 @@ func TestPaidRedirectIsNotPassedOn(t *testing.T) {
 
 func TestUnsavedSpendingStopsRequests(t *testing.T) {
 	orca := startPaidOrca(t, 10, 10, nil)
-	if err := os.RemoveAll(filepath.Dir(orca.spendingFile)); err != nil {
+	if err := os.Remove(orca.spendingFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(orca.spendingFile, 0o700); err != nil { // no file can replace a directory
 		t.Fatal(err)
 	}
 	resp, _ := orca.post(t, "/v1/chat/completions", paidBody)

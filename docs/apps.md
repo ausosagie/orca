@@ -26,7 +26,7 @@ When an app has an Orca key and sends no Anthropic credential, Orca can pay with
 
 ## Settings
 
-Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`. Flags on the command line win.
+Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`, and on Windows it is `%LOCALAPPDATA%\orca\orca.yaml`. Flags on the command line win.
 
 ```yaml
 batch_model: gemma4:26b-a4b-it-qat

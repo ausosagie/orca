@@ -3,6 +3,7 @@ package usage
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -54,7 +55,7 @@ func TestRecordsAreReadBack(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := info.Mode().Perm(); got != want {
+		if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != want { // Windows has no such permissions
 			t.Errorf("Permissions of %s = %v, want %v", path, got, want)
 		}
 	}

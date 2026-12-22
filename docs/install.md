@@ -2,6 +2,8 @@
 
 This sets up Orca with a model that runs on your Mac. It costs nothing and needs no accounts. Connecting Claude Code or paid models comes after that, and is optional.
 
+On a PC, use the [Windows guide](install-windows.md).
+
 **Want an AI assistant to help?** Paste this into Claude Code, or a chat that can open web pages:
 
 > Read https://raw.githubusercontent.com/ausosagie/orca/main/docs/install-with-ai.md and help me set up Orca on my Mac.

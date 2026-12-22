@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,25 @@ func openLedger(t *testing.T, dir string, limits Limits) *Ledger {
 	}
 	t.Cleanup(func() { l.Close() }) // closing twice is harmless
 	return l
+}
+
+// preventSaving puts a directory where spending.json belongs, which no file can
+// replace. The function it returns removes the directory.
+func preventSaving(t *testing.T, dir string) (allow func()) {
+	t.Helper()
+	path := filepath.Join(dir, "spending.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // mustReserve reserves money that is known to be available.
@@ -237,18 +257,14 @@ func TestDeletedFileDoesNotResetSpending(t *testing.T) {
 }
 
 func TestReservationNeedsSavedFile(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "orca")
+	dir := t.TempDir()
 	l := openLedger(t, dir, Limits{Total: 10, PerApp: 10})
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
-	}
+	allowSaving := preventSaving(t, dir)
 	var limitErr *LimitError
 	if _, err := l.Reserve("a", 1); err == nil || errors.As(err, &limitErr) {
-		t.Errorf("Reserve without a directory = %v, want an error about saving", err)
+		t.Errorf("Reserve without saving = %v, want an error about saving", err)
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	allowSaving()
 	mustReserve(t, l, "a", 10) // the failed one must not count
 }
 
@@ -259,6 +275,8 @@ func TestOnlyOneLedgerForEachFile(t *testing.T) {
 	if second, err := Open(dir, limits); err == nil {
 		second.Close()
 		t.Error("Open succeeded while another Ledger uses the file, want an error")
+	} else if !strings.Contains(err.Error(), "another Orca") {
+		t.Errorf("Open while another Ledger uses the file = %v, want an error that names another Orca", err)
 	}
 	first.Close()
 	openLedger(t, dir, limits)
@@ -314,18 +332,14 @@ func TestConcurrentSettling(t *testing.T) {
 }
 
 func TestSettleThatCannotBeSaved(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "orca")
+	dir := t.TempDir()
 	l := openLedger(t, dir, Limits{Total: 10, PerApp: 10})
 	r := mustReserve(t, l, "a", 10)
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatal(err)
-	}
+	allowSaving := preventSaving(t, dir)
 	if err := r.Settle(1); err == nil {
-		t.Error("Settle without a directory succeeded, want an error")
+		t.Error("Settle without saving succeeded, want an error")
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	allowSaving()
 	if _, err := l.Reserve("a", 1); err == nil {
 		t.Error("Reserve(1) succeeded, want the full amount to stay spent")
 	}
@@ -406,6 +420,11 @@ func TestForgetLimits(t *testing.T) {
 func TestUnsavedLimitsAreAnError(t *testing.T) {
 	dir := t.TempDir()
 	if err := openLedger(t, dir, Limits{Total: 100, PerApp: 50}).Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The file can still be read. Unix needs a read-only directory to stop it from
+	// being replaced, and Windows needs a read-only file.
+	if err := os.Chmod(filepath.Join(dir, "spending.json"), 0o400); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(dir, 0o500); err != nil {

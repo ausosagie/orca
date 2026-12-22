@@ -4,7 +4,7 @@ Orca is a local gateway for AI models. Your apps connect to one address on your 
 
 It works with Claude Code, OpenClaw, the Antigravity CLI, and other apps that use the Anthropic, OpenAI or Gemini API and let you change its address.
 
-> **Status:** early development. Orca runs on one device and has only been tested on macOS. Settings may still change.
+> **Status:** early development. Orca runs on one device and is used daily only on macOS. On Windows it has only had automatic tests. Settings may still change.
 
 ## What it does
 
@@ -22,11 +22,11 @@ Your scripts ────┘                                  └─> OpenRouter
 
 ## Try it
 
-The [installation guide](docs/install.md) starts from nothing on a Mac. To have an AI assistant do it or walk you through it, paste this into Claude Code or a chat that can open web pages:
+The installation guides for [Mac](docs/install.md) and [Windows](docs/install-windows.md) start from nothing. To have an AI assistant do it or walk you through it, paste this into Claude Code or a chat that can open web pages:
 
-> Read https://raw.githubusercontent.com/ausosagie/orca/main/docs/install-with-ai.md and help me set up Orca on my Mac.
+> Read https://raw.githubusercontent.com/ausosagie/orca/main/docs/install-with-ai.md and help me set up Orca on my computer.
 
-If you already have [Go](https://go.dev/dl/) 1.25 or later and Ollama, this uses only a local model, so it costs nothing:
+If you already have [Go](https://go.dev/dl/) 1.25 or later and Ollama, this uses only a local model, so it costs nothing. These commands are for a Mac:
 
 ```sh
 ollama pull llama3.1
@@ -72,7 +72,7 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 
 ## Learn more
 
-- [Installing](docs/install.md): setup on a Mac, common problems, updating and removing
+- Installing on a [Mac](docs/install.md) or on [Windows](docs/install-windows.md): setup, common problems, updating and removing
 - [Connecting apps](docs/apps.md): setup for Claude Code, OpenClaw and the Antigravity CLI, keys, settings and spending limits
 - [Design](docs/design.md): how Orca works, and the rules it must follow
 - [Findings](docs/findings.md): measurements of local models and apps
@@ -83,6 +83,8 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 go test ./...                     # uses fake providers, so it costs nothing
 go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw, Antigravity CLI and Ollama
 ```
+
+GitHub runs the first command's tests on macOS and Windows after every push.
 
 The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide).
 

@@ -4,8 +4,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -131,7 +133,7 @@ func TestIdentifyWhileKeysChange(t *testing.T) {
 				t.Errorf("Changing keys returned an error: %v", err)
 			}
 			return
-		default:
+		case <-time.After(time.Millisecond): // or on Windows the file would always be open
 		}
 	}
 }
@@ -208,7 +210,7 @@ func TestFileIsPrivateAndHasNoKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := info.Mode().Perm(), os.FileMode(0o600); got != want {
+	if got, want := info.Mode().Perm(), os.FileMode(0o600); runtime.GOOS != "windows" && got != want { // Windows has no such permissions
 		t.Errorf("Key file permissions = %o, want %o", got, want)
 	}
 	data, err := os.ReadFile(s.path)

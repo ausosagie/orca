@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/ausosagie/orca/internal/atomicfile"
 )
 
 // Amount is a sum of money in billionths of a US dollar. Whole numbers add up
@@ -181,7 +183,7 @@ func Read(dir, month string) (apps map[string]Amount, limits Limits, err error) 
 // read returns the content of the file at path. A damaged file is an error,
 // because starting again from zero would allow the full limit a second time.
 func read(path string) (record, error) {
-	data, err := os.ReadFile(path)
+	data, err := atomicfile.Read(path)
 	if err != nil {
 		return record{}, err
 	}
@@ -260,32 +262,7 @@ func (l *Ledger) save() error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(l.path), "spending-*.tmp") // readable only by this user
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name()) // does nothing once the file has been renamed
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil { // or a power cut could lose it
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), l.path); err != nil {
-		return err
-	}
-	// The new name must survive a power cut too.
-	dir, err := os.Open(filepath.Dir(l.path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return atomicfile.Write(l.path, data)
 }
 
 // Reservation is money set aside for one request.

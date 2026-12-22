@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"io"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -61,10 +63,23 @@ func TestMissingConfigDir(t *testing.T) {
 
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "") // used in place of HOME on Linux
+	t.Setenv("LocalAppData", "")    // used in place of HOME on Windows
 	if err := serve([]string{"-port=-1"}); !errors.Is(err, errNoConfigDir) {
 		t.Errorf("serve without a home directory = %v, want %v", err, errNoConfigDir)
 	}
 	if err := manageKeys([]string{"create", "notes"}, io.Discard); !errors.Is(err, errNoConfigDir) {
 		t.Errorf("manageKeys(create) without a home directory = %v, want %v", err, errNoConfigDir)
+	}
+}
+
+func TestDefaultConfigDirOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows has a config directory that is copied to other devices")
+	}
+	local := t.TempDir()
+	t.Setenv("AppData", t.TempDir())
+	t.Setenv("LocalAppData", local)
+	if got, want := defaultConfigDir(), filepath.Join(local, "orca"); got != want {
+		t.Errorf("defaultConfigDir() = %q, want %q", got, want)
 	}
 }

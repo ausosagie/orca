@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +48,9 @@ func run(m *testing.M) int {
 	}
 	defer os.RemoveAll(dir)
 	orcaPath = filepath.Join(dir, "orca")
+	if runtime.GOOS == "windows" {
+		orcaPath += ".exe" // or Windows won't run it
+	}
 	if out, err := exec.Command("go", "build", "-race", "-o", orcaPath, "../cmd/orca").CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "Building orca: %v\n%s", err, out)
 		return 1
@@ -80,6 +84,7 @@ func startOrcaWithSettings(t *testing.T, settings string, env []string, flags ..
 	args := append([]string{"serve", "-port=0", "-config_dir=" + s.configDir, "-anthropic_url=http://127.0.0.1:1"}, flags...)
 	cmd := exec.Command(orcaPath, args...)
 	cmd.Env = append([]string{"HOME=" + t.TempDir()}, env...)
+	allowInterrupt(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("Connecting to orca's log: %v", err)
@@ -87,7 +92,7 @@ func startOrcaWithSettings(t *testing.T, settings string, env []string, flags ..
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Starting orca: %v", err)
 	}
-	s.interrupt = sync.OnceValue(func() error { return cmd.Process.Signal(os.Interrupt) })
+	s.interrupt = sync.OnceValue(func() error { return interrupt(cmd.Process) })
 
 	// Reading ends when orca exits and closes its log.
 	addresses := make(chan string, 1)

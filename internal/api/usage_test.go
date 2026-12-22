@@ -121,7 +121,11 @@ data: [DONE]
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			orca, dir := startRecordingOrca(t, nil)
-			handler := replyWith(test.status, test.contentType, test.reply)
+			answer := replyWith(test.status, test.contentType, test.reply)
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(20 * time.Millisecond) // the clock on Windows moves in steps of up to 16 ms
+				answer(w, r)
+			}
 			orca.cloud.handle = handler
 			if test.want.Provider == "ollama" {
 				local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -236,8 +240,9 @@ func TestFastReplyIsRecorded(t *testing.T) {
 			if diff := diffRecords(got, test.want); diff != "" {
 				t.Errorf("Record is wrong: %s", diff)
 			}
-			if got.Seconds < delay.Seconds() {
-				t.Errorf("Seconds = %v, want at least %v", got.Seconds, delay.Seconds())
+			// The clock on Windows moves in steps of up to 16 ms.
+			if want := (delay - 16*time.Millisecond).Seconds(); got.Seconds < want {
+				t.Errorf("Seconds = %v, want at least %v", got.Seconds, want)
 			}
 		})
 	}
