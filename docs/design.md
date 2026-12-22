@@ -122,7 +122,7 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 
 | Phase | Outcome |
 |---|---|
-| 0 | Risky assumptions tested with throwaway code in `spike/` |
+| 0 | Risky assumptions tested with throwaway code, since removed |
 | 1 | MVP on one device: both APIs, routing, wait prediction, queue, fallback, budgets, CLI |
 | 2 | Multiple devices over gRPC |
 | 3 | Warm handoffs (the local model reads the conversation in the background before taking over), more strategies and runtimes |

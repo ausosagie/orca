@@ -45,8 +45,6 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 
 **Translation** (`internal/translate`) happens only if a model doesn't accept the app's format. Anthropic's Messages is the internal format, so a new format is translated to and from that one, never directly to another. A translated request then takes the same path as any other, and a wrapper around the `ResponseWriter` translates the reply.
 
-`spike/` is throwaway code from early experiments. Don't build on it.
-
 ## Decisions to keep
 
 - One dependency, the YAML library. That includes tests: don't add `go-cmp`, even if a style review asks for it.

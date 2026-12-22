@@ -6,7 +6,7 @@ Phase 0 was measured on 2026-12-21 with an M4 MacBook Air (32GB), Ollama 0.40.25
 
 ## Claude Code through a proxy
 
-Tested by sending one-line prompts through `spike/proxy`.
+Tested by sending one-line prompts through a small test proxy, [since removed](https://github.com/ausosagie/orca/tree/038b044/spike/proxy).
 
 | Question | Result |
 |---|---|

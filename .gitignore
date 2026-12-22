@@ -11,7 +11,4 @@ spending.lock
 *.db
 *.db-*
 
-# Phase 0 request logs
-/spike/logs/
-
 .DS_Store
