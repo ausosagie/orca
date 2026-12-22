@@ -86,7 +86,7 @@ go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw, An
 
 GitHub runs the first command's tests on macOS and Windows after every push.
 
-The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide).
+The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide). AI coding agents should read [AGENTS.md](AGENTS.md) first.
 
 ## Licence
 

@@ -77,8 +77,8 @@ Raw Markdown is at `https://raw.githubusercontent.com/google/styleguide/gh-pages
 
 ## Tests
 
-- Use only the standard `testing` package plus `github.com/google/go-cmp/cmp`. No assertion libraries.
-- Write failures as `Func(input) = got, want want`, with got before want. For large values use `cmp.Diff(want, got)` and label it `(-want +got)`.
+- Use only the standard `testing` package. No assertion libraries, and no `go-cmp`, which the guide suggests: Orca keeps to one dependency.
+- Write failures as `Func(input) = got, want want`, with got before want.
 - Use table-driven tests when cases share the same logic, with named fields and descriptive case names. Write separate tests when the logic differs.
 - Prefer `t.Error` so the test continues. Use `t.Fatal` only when continuing is pointless, and never from another goroutine.
 - Setup helpers call `t.Helper()`. Keep pass/fail decisions in the `Test` function.
