@@ -353,3 +353,23 @@ func TestGeminiSettings(t *testing.T) {
 		t.Errorf("Other providers received %d requests, want 0", got)
 	}
 }
+
+// The Antigravity SDK can't send a key for a local model in any other way.
+func TestLocalModelWithKeyInAddress(t *testing.T) {
+	t.Parallel()
+	local := startFakeProvider(t)
+	orca := startOrca(t, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	key := orca.createKey(t, "-local_only", "sdk")
+
+	status, reply := post(t, orca.address+"/key/"+key+"/v1/chat/completions", nil, batchRequest)
+
+	if status != http.StatusOK || reply != openAIStream {
+		t.Errorf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, openAIStream)
+	}
+	if got := len(local.received()); got != 1 {
+		t.Errorf("Ollama received %d requests, want 1", got)
+	}
+	if strings.Contains(orca.log.String(), "orca_") {
+		t.Error("orca's log has the key in it")
+	}
+}

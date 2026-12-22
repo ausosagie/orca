@@ -394,3 +394,32 @@ func TestCheckGeminiRequest(t *testing.T) {
 		})
 	}
 }
+
+// The Antigravity SDK sends a field that Google doesn't document.
+func TestGeminiSessionIsRemoved(t *testing.T) {
+	// The exact text matters, because escaping it would make the request longer.
+	const (
+		start = `"contents":[{"parts":[{"text":"PRIVATE <b>"}]}],"generationConfig":{"maxOutputTokens":10}`
+		end   = `"systemInstruction":{"parts":[{"functionCall":{"name":"f","args":{"n":12345678901234567890}}}]}`
+		want  = "{" + start + "," + end + "}"
+	)
+	for _, session := range []string{`"PRIVATE"`, `123`, `null`} {
+		t.Run(session, func(t *testing.T) {
+			orca := startGeminiOrca(t, 100, nil)
+			resp, reply := orca.postGemini(t, geminiPath, orca.openKey, "{"+start+`,"sessionId":`+session+","+end+"}")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("Reply = %d %q, want %d", resp.StatusCode, reply, http.StatusOK)
+			}
+			requests := orca.cloud.received()
+			if len(requests) != 1 {
+				t.Fatalf("Google received %d requests, want 1", len(requests))
+			}
+			if got := requests[0].body; got != want {
+				t.Errorf("Google received %s, want %s", got, want)
+			}
+			if logs := orca.logs.String(); strings.Contains(logs, "PRIVATE") {
+				t.Errorf("Log = %q, want nothing from the request in it", logs)
+			}
+		})
+	}
+}

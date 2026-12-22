@@ -20,6 +20,8 @@ orca keys delete openclaw
 
 An app can send its key as its normal API key, or in an `X-Orca-Key` header if it also has its own credential for Anthropic. Orca removes the key before passing a request on.
 
+If an app can only change the address, put the key in it: `http://127.0.0.1:4141/key/orca_...` in place of `http://127.0.0.1:4141`. Orca doesn't log the key, but the app may save or show its address, so use a local-only key where you can.
+
 When an app has an Orca key and sends no Anthropic credential, Orca can pay with its own Anthropic key. That needs a [spending limit](#paid-models-and-spending-limits).
 
 ## Settings
@@ -148,6 +150,23 @@ The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app 
 - **These models work:** Gemini 4 Carbon, Neon and Hydrogen, Gemini Helium, and Gemini 3.8 and 3.6 Flash.
 - **Web search and documents such as PDFs don't work.** Orca refuses them because they could add to the cost.
 - **Only Gemini models are available in this format**, not `orca/batch`, `orca/auto` or OpenRouter models.
+
+## Antigravity SDK
+
+Python agents made with the [Antigravity SDK](https://antigravity.google/docs/sdk/overview) can use Orca too. Tested with version 0.1.24. Its settings for local models have no key, so put the key in the address:
+
+```python
+from google.antigravity import LocalOpenAIAgentConfig
+
+config = LocalOpenAIAgentConfig(
+    model="orca/batch",
+    base_url="http://127.0.0.1:4141/key/orca_.../v1",
+).lightweight()
+```
+
+- **Use `.lightweight()` with local models.** It shortens the SDK's instructions to about 5,000 tokens.
+- **`orca/auto` and OpenRouter models work the same way**, with a key that isn't local-only.
+- **For Gemini models**, use `LocalAgentConfig` with the two environment variables from the [Antigravity CLI](#antigravity-cli). Tested only with a fake Gemini server. Orca removes the SDK's `sessionId` field, because Google doesn't say whether it affects the cost.
 
 ## OpenClaw
 

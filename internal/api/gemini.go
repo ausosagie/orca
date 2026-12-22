@@ -19,7 +19,8 @@ const geminiKeyHeader = "X-Goog-Api-Key"
 var geminiHeaders = []string{"Accept", "User-Agent", "X-Goog-Api-Client"}
 
 // serveGemini handles requests in Gemini's format, which name the model and the
-// method in the address. Orca pays for them, and forwards the body unchanged.
+// method in the address. Orca pays for them, and forwards the body unchanged
+// except for sessionField.
 func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.App) {
 	model, method, _ := strings.Cut(r.PathValue("call"), ":")
 	var query string
@@ -69,6 +70,12 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	body, err = withoutSession(body)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	setBody(r, body)
 
 	proxy := s.newProxy(s.geminiURL, "gemini/"+model)
 	rewrite := proxy.Rewrite

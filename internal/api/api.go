@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ const (
 	// classHeader is Claude Code's label for the kind of request.
 	classHeader = "X-Claude-Code-Request-Class"
 	// keyHeader carries an app's Orca key when the app also sends a credential
-	// for the provider.
+	// for the provider. movePathKey puts a key from the address here too.
 	keyHeader = "X-Orca-Key"
 
 	countTokensPath = "/v1/messages/count_tokens"
@@ -193,12 +194,32 @@ func (s *Server) MeasureLocalModels(ctx context.Context) error {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r = movePathKey(r)
 	if err := checkSender(r); err != nil {
 		s.logger.Warn("Refused a request", "reason", err)
 		writeError(w, r, http.StatusForbidden, err.Error())
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// movePathKey returns r with an Orca key at the start of its path moved to
+// keyHeader, as in "/key/orca_.../v1/messages". Some apps have no setting for a
+// key, but let the user change the address. The key must not stay in the path,
+// which is logged. A key in the path replaces one in a header.
+func movePathKey(r *http.Request) *http.Request {
+	// The mux redirects a path with extra slashes, which are easy to add by
+	// mistake. That would lose the key, or make the app send it on in a Referer.
+	rest, ok := strings.CutPrefix(path.Clean(r.URL.Path), "/key/"+keys.Prefix)
+	if !ok {
+		return r
+	}
+	key, endpoint, _ := strings.Cut(rest, "/")
+	moved := r.Clone(r.Context())
+	moved.URL.Path, moved.URL.RawPath = "/"+endpoint, ""
+	moved.RequestURI = moved.URL.RequestURI()
+	moved.Header.Set(keyHeader, keys.Prefix+key)
+	return moved
 }
 
 // identified returns a handler that finds out which app sent a request before
@@ -463,6 +484,10 @@ func takeKey(h http.Header) string {
 		}
 		h.Del(name)
 	}
+	// The app's address can have a key in it, and then so can this header.
+	if strings.Contains(strings.Join(h.Values("Referer"), " "), keys.Prefix) {
+		h.Del("Referer")
+	}
 	h.Del(geminiKeyHeader) // Orca only uses its own, and no other provider may see it
 	return key
 }
@@ -546,6 +571,11 @@ func withFields(body []byte, values map[string]any) ([]byte, error) {
 		}
 		fields[name] = raw
 	}
+	return encodeFields(fields)
+}
+
+// encodeFields returns a JSON object with these fields.
+func encodeFields(fields map[string]json.RawMessage) ([]byte, error) {
 	// Escaping characters such as < would make the request look larger, so paying
 	// for it would set aside too much.
 	var b bytes.Buffer

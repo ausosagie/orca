@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -8,10 +9,11 @@ import (
 // These are the fields in Gemini's format that can't make a request cost more
 // than its length and output limit suggest. Others are refused, as in
 // paidFields. Google also accepts names such as max_output_tokens, which are
-// refused so that each setting has only one name.
+// refused so that each setting has only one name. sessionField is an exception: it
+// is accepted here, and removed before the request is forwarded.
 var (
 	geminiFields = map[string]bool{
-		"contents": true, "generationConfig": true, "safetySettings": true, "systemInstruction": true,
+		"contents": true, "generationConfig": true, "safetySettings": true, sessionField: true, "systemInstruction": true,
 		"toolConfig": true, "tools": true,
 	}
 	geminiConfigFields = map[string]bool{
@@ -36,6 +38,24 @@ var (
 	}
 	geminiDataFields = map[string]bool{"data": true, "displayName": true, "mimeType": true}
 )
+
+// sessionField is sent by the Antigravity SDK. Google doesn't document it for this
+// API, so it could add to the cost, and Orca removes it.
+const sessionField = "sessionId"
+
+// withoutSession returns a request in Gemini's format without its sessionField.
+// Other requests stay exactly as they are.
+func withoutSession(body []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	if _, ok := fields[sessionField]; !ok {
+		return body, nil
+	}
+	delete(fields, sessionField)
+	return encodeFields(fields)
+}
 
 // checkGeminiRequest does the same as checkPaidRequest for Gemini's format. The
 // output limit must be set, and covers reasoning too.

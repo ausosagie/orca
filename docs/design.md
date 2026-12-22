@@ -81,7 +81,7 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 
 ## Rules that must hold
 
-- Forward requests to Anthropic byte-for-byte, including unknown headers and fields. The only exception is `Accept-Encoding`, so that Orca can read token counts in the reply. Pass `ping` events through.
+- Forward requests to Anthropic byte-for-byte, including unknown headers and fields. The only exceptions are `Accept-Encoding`, so that Orca can read token counts in the reply, and a `Referer` that has an Orca key in it. Pass `ping` events through.
 - Never edit earlier conversation history. Current Claude models can reject altered history.
 - Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
