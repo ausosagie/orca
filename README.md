@@ -77,3 +77,7 @@ go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw and
 ```
 
 The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide).
+
+## Licence
+
+[MIT](LICENSE)
