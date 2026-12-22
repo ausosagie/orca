@@ -55,6 +55,10 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 
 **Predicted wait** = queue + model load + (prompt tokens − cached tokens) ÷ reading speed at that prompt size. A short benchmark gives the starting values, and real requests keep them current.
 
+### Built so far
+
+`orca/auto` chooses between the batch model and one OpenRouter model, by privacy, prompt size, predicted wait and whether the local model is busy. A conversation keeps its model, and the other model is the fallback. Roles, strategies and Claude aren't part of that choice yet.
+
 ### Room for a classifier
 
 Routing starts with fixed rules based on the app, request size, tools and Claude Code's labels. A classifier may later help with step 2, by judging whether a request is easy enough for a cheaper model. It could be a small local model, or a hosted one such as [Jev](https://typesafe.ai). Not built yet.

@@ -83,6 +83,7 @@ Added during Phase 1, on 2026-12-21, on battery power. Gemma is `gemma4:26b-a4b-
 - **Gemma leaves little room for anything else.** Free memory fell to 16%, and macOS moved about 7 GB to disk.
 - **Turning thinking off makes short answers much faster.** Summaries took 1.2 s instead of 11 s, and all 4 were still right.
 - **Without thinking, Gemma can leave stray text after using a tool.** Replaying OpenClaw's own request gave replies starting with `thought <channel|>` in 11 of 20 tries, and in 0 of 6 with thinking on. Requests with no tools or results had none in 40 tries. The same request without its tool list, but with the tool's result, had it in 9 of 12. `batch_thinking: false` therefore skips requests that offer tools or contain a tool's result.
+- **With all its usual tools, OpenClaw is too slow on Gemma.** On 2026-12-22, reading one small file took 4 minutes, in four calls of about a minute each. The jobs in the table had few or no tools. Through `orca/auto`, OpenRouter answered the same request in 9 s, because Orca predicted a wait of 35 s for Gemma.
 - **In OpenAI's format, Ollama prefers `reasoning` to `reasoning_effort`.** Orca sets both.
 
 ## OpenRouter

@@ -25,8 +25,8 @@ import (
 var openRouterHeaders = []string{"Accept", "Anthropic-Version", "Content-Type", "User-Agent"}
 
 // sendToOpenRouter sends a request to a model that the user has allowed. Orca
-// pays for it.
-func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model string) {
+// pays for it. requested is the model that the app asked for.
+func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model, requested string) {
 	if !app.AllowCloud {
 		s.refuseCloud(w, r, app, model)
 		return
@@ -83,11 +83,12 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 	// The output limit covers reasoning with most providers, but not with all.
 	outputTokens := size.output + size.reasoning
 	s.sendPaid(w, r, proxy, paidRequest{
-		app:      app.Name,
-		provider: "openrouter",
-		model:    model,
-		highest:  rates.Highest(size.input, outputTokens),
-		bill:     new(openRouterBill),
+		app:       app.Name,
+		requested: requested,
+		provider:  "openrouter",
+		model:     model,
+		highest:   rates.Highest(size.input, outputTokens),
+		bill:      new(openRouterBill),
 	})
 }
 
@@ -170,11 +171,12 @@ func (s *Server) payAnthropic(w http.ResponseWriter, r *http.Request, app keys.A
 	// asks for compression, and removes it again.
 	r.Header.Del("Accept-Encoding")
 	s.sendPaid(w, r, s.newProxy(s.anthropicURL, "anthropic"), paidRequest{
-		app:      app.Name,
-		provider: "anthropic",
-		model:    model,
-		highest:  claude.Rates().Highest(size.input, size.output),
-		bill:     &claudeBill{model: claude},
+		app:       app.Name,
+		requested: model,
+		provider:  "anthropic",
+		model:     model,
+		highest:   claude.Rates().Highest(size.input, size.output),
+		bill:      &claudeBill{model: claude},
 	})
 }
 
@@ -190,11 +192,12 @@ func (s *Server) checkCanPay(w http.ResponseWriter, r *http.Request) bool {
 
 // paidRequest describes a request that Orca pays for.
 type paidRequest struct {
-	app      string
-	provider string
-	model    string
-	highest  float64 // most it can cost, in US dollars
-	bill     bill
+	app       string
+	requested string // the model that the app asked for
+	provider  string
+	model     string
+	highest   float64 // most it can cost, in US dollars
+	bill      bill
 }
 
 // sendPaid sends a request through proxy if the app can afford it, and records
@@ -213,7 +216,7 @@ func (s *Server) sendPaid(w http.ResponseWriter, r *http.Request, proxy *httputi
 		return
 	}
 
-	rec := usage.Record{Time: time.Now(), App: req.app, Requested: req.model, Model: req.model, Provider: req.provider}
+	rec := usage.Record{Time: time.Now(), App: req.app, Requested: req.requested, Model: req.model, Provider: req.provider}
 	cost := reservation.Amount()
 	var connected atomic.Bool // set by the transport, maybe from another goroutine
 	m := &meter{bill: req.bill}

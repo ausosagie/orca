@@ -23,6 +23,9 @@ const (
 // BatchModel is the model name apps use for background work.
 const BatchModel = "orca/batch"
 
+// AutoModel is the model name for requests that leave the choice to Orca.
+const AutoModel = "orca/auto"
+
 // Request describes a request without its content.
 type Request struct {
 	Model    string // the model the app asked for
@@ -70,17 +73,33 @@ func (m LocalModel) Wait(tokens int) time.Duration {
 // CheckFast returns nil if m should answer a RoleFast request, or an error that
 // says why not.
 func (m LocalModel) CheckFast(r Request, maxWait time.Duration) error {
-	switch {
-	case m.TokensPerSecond <= 0:
-		return errors.New("local model's speed is not known yet")
-	case m.Busy:
-		return errors.New("local model is busy")
-	case !r.TextOnly:
+	if !r.TextOnly {
 		return errors.New("request has tools, images or other extras")
-	case r.Tokens > m.MaxPromptTokens():
-		return fmt.Errorf("prompt is too long: about %d tokens > %d maximum", r.Tokens, m.MaxPromptTokens())
 	}
-	if wait := m.Wait(r.Tokens); wait > maxWait {
+	return m.CheckWait(r.Tokens, maxWait)
+}
+
+// CheckFit returns an error if a prompt is too long for m.
+func (m LocalModel) CheckFit(tokens int) error {
+	if most := m.MaxPromptTokens(); tokens > most {
+		return fmt.Errorf("prompt is too long: about %d tokens > %d maximum", tokens, most)
+	}
+	return nil
+}
+
+// CheckWait returns nil if m can start replying to a prompt within maxWait, or an
+// error that says why not.
+func (m LocalModel) CheckWait(tokens int, maxWait time.Duration) error {
+	if m.TokensPerSecond <= 0 {
+		return errors.New("local model's speed is not known yet")
+	}
+	if m.Busy {
+		return errors.New("local model is busy")
+	}
+	if err := m.CheckFit(tokens); err != nil {
+		return err
+	}
+	if wait := m.Wait(tokens); wait > maxWait {
 		return fmt.Errorf("predicted wait of %s is over the limit of %s", wait.Round(100*time.Millisecond), maxWait)
 	}
 	return nil

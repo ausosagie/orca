@@ -20,46 +20,63 @@ import (
 // fastModel is a local model that answers small side requests, with Claude as
 // the backup.
 type fastModel struct {
-	name    string
+	localModel
 	maxWait time.Duration
 	url     *url.URL // Ollama's Anthropic-format endpoint
-	ollama  *ollama.Client
+}
+
+// localModel is an Ollama model whose speed can be measured.
+type localModel struct {
+	name   string
+	ollama *ollama.Client
 
 	mu            sync.Mutex // guards the fields below
 	speed         ollama.Speed
 	contextTokens int
+	retryAt       time.Time // when to measure again after a failure
 }
+
+// needsMeasuring reports whether the speed is unknown and it is time to try. Each
+// try reloads the model, so one that fails isn't repeated right away.
+func (l *localModel) needsMeasuring() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.speed.TokensPerSecond <= 0 && !time.Now().Before(l.retryAt)
+}
+
+const measureRetryDelay = 5 * time.Minute
 
 // measure finds out how fast the model is on this device. Until it succeeds,
 // the model isn't used.
-func (f *fastModel) measure(ctx context.Context) error {
-	speed, err := f.ollama.MeasureSpeed(ctx, f.name)
+func (l *localModel) measure(ctx context.Context) error {
+	speed, err := l.ollama.MeasureSpeed(ctx, l.name)
+	var contextTokens int
+	if err == nil {
+		contextTokens, err = l.ollama.ContextLength(ctx, l.name)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if err != nil {
+		l.retryAt = time.Now().Add(measureRetryDelay)
 		return err
 	}
-	contextTokens, err := f.ollama.ContextLength(ctx, f.name)
-	if err != nil {
-		return err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.speed = speed
-	f.contextTokens = contextTokens
+	l.speed = speed
+	l.contextTokens = contextTokens
 	return nil
 }
 
 // state returns what is known about the model right now.
-func (f *fastModel) state(ctx context.Context, busy bool) (router.LocalModel, error) {
-	f.mu.Lock()
+func (l *localModel) state(ctx context.Context, busy bool) (router.LocalModel, error) {
+	l.mu.Lock()
 	m := router.LocalModel{
-		ContextTokens:   f.contextTokens,
-		TokensPerSecond: f.speed.TokensPerSecond,
-		LoadTime:        f.speed.LoadTime,
+		ContextTokens:   l.contextTokens,
+		TokensPerSecond: l.speed.TokensPerSecond,
+		LoadTime:        l.speed.LoadTime,
 		Busy:            busy,
 	}
-	f.mu.Unlock()
+	l.mu.Unlock()
 
-	contextTokens, loaded, err := f.ollama.LoadedContextLength(ctx, f.name)
+	contextTokens, loaded, err := l.ollama.LoadedContextLength(ctx, l.name)
 	if err != nil {
 		return router.LocalModel{}, err
 	}

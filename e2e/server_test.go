@@ -299,3 +299,31 @@ func TestStatusForgetsRemovedLimit(t *testing.T) {
 		t.Errorf("orca status = %v, want it to contain %q:\n%s", err, want, out)
 	}
 }
+
+func TestAutoModel(t *testing.T) {
+	t.Parallel()
+	const body = `{"model":"orca/auto","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
+	cloud, local := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrcaWithSettings(t, "openrouter_models: fake/model\nmonthly_limit: 5\nbatch_model: fake:latest", []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-ollama_url="+local.url)
+	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
+
+	if status, reply := post(t, orca.address+"/v1/messages", bearer(private), body); status != http.StatusOK {
+		t.Errorf("Local-only app: status = %d, want %d, reply: %s", status, http.StatusOK, reply)
+	}
+	if n := len(cloud.received()); n != 0 {
+		t.Errorf("Cloud provider received %d requests from a local-only app, want 0", n)
+	}
+	// OpenRouter answers until Orca has measured the local model.
+	for start := time.Now(); len(local.received()) < 2; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("Local model received no request from the other app after 5s")
+		}
+		if status, reply := post(t, orca.address+"/v1/chat/completions", bearer(open), body); status != http.StatusOK || reply != openAIStream {
+			t.Fatalf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, openAIStream)
+		}
+	}
+	if n := len(cloud.received()); n == 0 {
+		t.Error("Cloud provider received no requests, want the first one")
+	}
+}

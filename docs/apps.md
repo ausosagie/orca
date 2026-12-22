@@ -32,8 +32,26 @@ batch_thinking: false
 ```
 
 - **`batch_model`** answers `orca/batch` requests. See [how two local models compare](findings.md#gemma-4-26b-compared-with-llama31).
-- **`batch_thinking: false`** makes a model that thinks first answer sooner. It applies only to `orca/batch` requests that don't use tools, because Gemma 4 can add stray text to its replies when it uses tools without thinking. Some models always think.
-- **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). Set it only if there is enough memory for both models.
+- **`batch_thinking: false`** makes a model that thinks first answer sooner. It applies only to requests that don't use tools, because Gemma 4 can add stray text to its replies when it uses tools without thinking. Some models always think.
+- **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). [`orca/auto`](#letting-orca-choose) uses the same limit. Set it only if there is enough memory for both models.
+
+## Letting Orca choose
+
+An app that asks for `orca/auto`, in either API format, leaves the choice to Orca. It picks between `batch_model` and **the first model in `openrouter_models`**:
+
+| Situation | Orca uses |
+|---|---|
+| The app has a local-only key or no Orca key, or OpenRouter isn't set up | The local model, always |
+| The local model can start answering within `max_wait` | The local model |
+| The prompt is too long for it, it would take too long, or it is busy | OpenRouter |
+| The chosen model fails before it starts to answer | The other one, if the prompt fits |
+
+- **A conversation stays with its model** until it no longer fits, because another model would have to read all of it again. Orca forgets this after an hour without requests, or when it restarts.
+- **OpenRouter answers the first requests after a start**, while Orca measures the local model. That loads the model, which can take a lot of memory.
+- **You can't tell beforehand where a request goes.** For private work, use `orca/batch` or a local-only key.
+- **Claude isn't one of the choices yet.** Don't put a Claude model first in `openrouter_models` either: it might reject a conversation that a local model started, because of the local model's thinking.
+
+`orca status` shows which models answered.
 
 ## What Orca did
 
@@ -71,7 +89,7 @@ openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
 
 An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
 
-- **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead.
+- **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead, unless the app asked for [`orca/auto`](#letting-orca-choose).
 - **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write.
 - **If a reply is cut off, the full amount set aside counts as spent**, because the real cost is unknown. This includes replies that you cancel.
 - **Requests are limited to text, images and tools that run in the app.** Orca refuses options that could add to the cost, such as web search, documents, backup models and faster processing.

@@ -46,6 +46,7 @@ Next, [connect your apps](docs/apps.md), which also covers app keys, settings an
 | The app asks for | Orca sends it to |
 |---|---|
 | `orca/batch` | Your chosen local model, never the cloud |
+| `orca/auto` | Your local model if it can answer in time, otherwise an OpenRouter model that you allowed |
 | `claude-...` | Anthropic |
 | `claude-...`, for one of Claude Code's small side requests | A local model if you set one up and it can answer in time, otherwise Anthropic |
 | An OpenRouter model that you allowed | OpenRouter |
@@ -61,7 +62,7 @@ Next, [connect your apps](docs/apps.md), which also covers app keys, settings an
 
 ## What's next
 
-Orca already falls back to Claude when a local model can't answer a side request. It can't yet do that for other requests, queue local requests, or choose the best model for most of them. After that come several devices working together, and later a web interface. See the [full plan](docs/design.md#build-order).
+With `orca/auto`, Orca chooses between one local model and one OpenRouter model. It can't yet include Claude in that choice, compare more models, or queue local requests. After that come several devices working together, and later a web interface. See the [full plan](docs/design.md#build-order).
 
 ## Learn more
 

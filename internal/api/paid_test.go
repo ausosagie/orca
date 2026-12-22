@@ -347,7 +347,7 @@ func TestRefusedPaidRequests(t *testing.T) {
 		wantStatus  int
 		wantMessage string
 	}{
-		{name: "model_not_allowed", body: `{"model":"maker/other","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "available: orca/batch, maker/model"},
+		{name: "model_not_allowed", body: `{"model":"maker/other","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "available: orca/auto, orca/batch, maker/model"},
 		{name: "model_not_allowed_in_other_format", path: "/v1/messages", body: `{"model":"maker/other","max_tokens":10,"messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "unknown model"},
 		{name: "variant_not_allowed", body: `{"model":"maker/model:online","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "not available"},
 		{name: "local_only_app", body: paidBody, localOnly: true, wantStatus: http.StatusForbidden, wantMessage: "local-only"},

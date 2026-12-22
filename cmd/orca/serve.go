@@ -35,10 +35,10 @@ func serve(args []string) error {
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
 	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
-	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas (default: none)")
+	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas; orca/auto uses the first (default: none)")
 	monthlyLimit := flags.Float64(limitFlag, 0, "most that Orca's own API keys may spend in a month (UTC), in US dollars (default: nothing)")
 	monthlyLimitPerApp := flags.Float64(appLimitFlag, 0, "most that each app may spend of "+limitFlag+" (default: all of it)")
-	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for the fast model before Claude answers instead")
+	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for a local model before a cloud model answers instead")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}

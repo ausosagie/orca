@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,7 +58,7 @@ type Options struct {
 	Logger       *slog.Logger
 
 	// NoBatchThinking asks Ollama not to let BatchModel think before it answers
-	// orca/batch requests that don't use tools, whatever the app asks for. Some
+	// requests that don't use tools, whatever the app asks for. Some
 	// models always think. Otherwise the app or the model decides.
 	NoBatchThinking bool
 
@@ -65,8 +66,9 @@ type Options struct {
 	// have an Orca key and send no credential for Anthropic.
 	AnthropicKey string
 
-	// OpenRouterModels are the only OpenRouter models that apps may use. If there
-	// are any, OpenRouterURL is required. OpenRouterKey pays for them.
+	// OpenRouterModels are the only OpenRouter models that apps may use, and
+	// orca/auto uses the first one. If there are any, OpenRouterURL is required.
+	// OpenRouterKey pays for them.
 	OpenRouterModels []string
 	OpenRouterURL    *url.URL
 	OpenRouterKey    string
@@ -86,6 +88,7 @@ type Options struct {
 	// FastModel is an Ollama model that answers Claude Code's side requests,
 	// such as naming a session, when it can do so within MaxWait. Claude answers
 	// the rest. If FastModel is empty or MaxWait is zero, Claude answers them all.
+	// MaxWait also limits when orca/auto chooses BatchModel.
 	FastModel string
 	MaxWait   time.Duration
 }
@@ -98,7 +101,7 @@ type Server struct {
 	local        *httputil.ReverseProxy
 	ollama       *ollama.Client
 	batchModel   string
-	noThinking   bool // applies to orca/batch requests that don't use tools
+	noThinking   bool // applies to batchModel, for requests that don't use tools
 	keys         *keys.Store
 	anthropicURL *url.URL
 	anthropicKey string
@@ -111,6 +114,11 @@ type Server struct {
 	openRouterKey    string
 	openRouterPrices *prices.OpenRouter // nil if openRouterModels is empty
 	ledger           *spending.Ledger   // nil if Orca may not spend anything
+
+	batch         *localModel  // the batch model, measured once orca/auto needs it
+	measuring     sync.RWMutex // locked while the batch model is measured
+	maxWait       time.Duration
+	conversations conversations // that use orca/auto
 
 	fast          *fastModel   // nil if side requests always go to Claude
 	localRequests atomic.Int32 // requests that local models are working on
@@ -135,6 +143,8 @@ func New(opts Options) *Server {
 		openRouterKey:    opts.OpenRouterKey,
 		ledger:           opts.Ledger,
 	}
+	s.batch = &localModel{name: opts.BatchModel, ollama: s.ollama}
+	s.maxWait = opts.MaxWait
 	if len(opts.OpenRouterModels) > 0 {
 		s.openRouterPrices = prices.NewOpenRouter(opts.OpenRouterURL)
 	}
@@ -144,10 +154,9 @@ func New(opts Options) *Server {
 
 	if opts.FastModel != "" {
 		s.fast = &fastModel{
-			name:    opts.FastModel,
-			maxWait: opts.MaxWait,
-			url:     opts.OllamaURL.JoinPath("/v1/messages"),
-			ollama:  s.ollama,
+			localModel: localModel{name: opts.FastModel, ollama: s.ollama},
+			maxWait:    opts.MaxWait,
+			url:        opts.OllamaURL.JoinPath("/v1/messages"),
 		}
 	}
 
@@ -160,13 +169,15 @@ func New(opts Options) *Server {
 	return s
 }
 
-// MeasureLocalModels times the local models, which can take several seconds.
-// The Server works before and during the call, but doesn't use the fast model
-// until its speed is known.
+// MeasureLocalModels times the fast model, if there is one, which can take several
+// seconds. The Server works before and during the call, but doesn't use the fast
+// model until it succeeds. The batch model is timed when orca/auto first needs it.
 func (s *Server) MeasureLocalModels(ctx context.Context) error {
 	if s.fast == nil {
 		return nil
 	}
+	s.localRequests.Add(1) // or the batch model could be timed together with it
+	defer s.localRequests.Add(-1)
 	return s.fast.measure(ctx)
 }
 
@@ -207,7 +218,9 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, app, body)
+		s.sendToOllama(w, r, app, body, model)
+	case model == router.AutoModel:
+		s.serveAuto(w, r, app, body)
 	case isClaudeModel(model):
 		if !app.AllowCloud {
 			s.refuseCloud(w, r, app, model)
@@ -221,9 +234,9 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 		}
 		s.sendToAnthropic(w, r, app, body, model)
 	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, app, body, model)
+		s.sendToOpenRouter(w, r, app, body, model, model)
 	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, s.availableModels("Claude models", router.BatchModel)))
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, s.availableModels("Claude models", router.AutoModel, router.BatchModel)))
 	}
 }
 
@@ -255,11 +268,13 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, app, body)
+		s.sendToOllama(w, r, app, body, model)
+	case model == router.AutoModel:
+		s.serveAuto(w, r, app, body)
 	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, app, body, model)
+		s.sendToOpenRouter(w, r, app, body, model, model)
 	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, s.availableModels(router.BatchModel)))
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, s.availableModels(router.AutoModel, router.BatchModel)))
 	}
 }
 
@@ -341,9 +356,14 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 
 // sendToOllama sends a request to the batch model, after checking that the
 // whole prompt fits. Ollama would otherwise cut it short without saying so.
-func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.App, body []byte) {
+// requested is the model that the app asked for.
+func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, requested string) {
 	s.localRequests.Add(1)
 	defer s.localRequests.Add(-1)
+	// Measuring unloads the model, so wait for it to end. It can't start again
+	// while this request counts.
+	s.measuring.RLock()
+	s.measuring.RUnlock()
 
 	contextTokens, err := s.ollama.ContextLength(r.Context(), s.batchModel)
 	if r.Context().Err() != nil {
@@ -382,7 +402,7 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 	setBody(r, body)
 	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
 	r.Header.Del("Accept-Encoding") // so that Orca can read the reply
-	s.forward(w, r, s.local, usage.Record{App: app.Name, Requested: router.BatchModel, Model: s.batchModel, Provider: "ollama"})
+	s.forward(w, r, s.local, usage.Record{App: app.Name, Requested: requested, Model: s.batchModel, Provider: "ollama"})
 }
 
 // newProxy returns a proxy that forwards requests to target, leaving out the
@@ -507,7 +527,15 @@ func withFields(body []byte, values map[string]any) ([]byte, error) {
 		}
 		fields[name] = raw
 	}
-	return json.Marshal(fields)
+	// Escaping characters such as < would make the request look larger, so paying
+	// for it would set aside too much.
+	var b bytes.Buffer
+	encoder := json.NewEncoder(&b)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(fields); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSpace(b.Bytes()), nil
 }
 
 // isClaudeModel reports whether Anthropic serves a model. Orca refuses names it
