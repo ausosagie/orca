@@ -17,7 +17,7 @@ func TestRouting(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
 	orca := startOrca(t, []string{"ANTHROPIC_API_KEY=provider-key"},
-		"-anthropic_url="+cloud.url, "-ollama_url="+local.url, "-batch_model=fake:latest")
+		"-anthropic_url="+cloud.url, "-ollama_url="+local.url, "-batch_model=fake:latest", "-monthly_limit=5")
 
 	// The first key is created while Orca is running, and must work right away.
 	open := orca.createKey(t, "open")
@@ -166,5 +166,57 @@ func TestStoppingFinishesOpenRequests(t *testing.T) {
 
 	if status != http.StatusOK || reply != anthropicStream {
 		t.Errorf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, anthropicStream)
+	}
+}
+
+func TestSpendingLimit(t *testing.T) {
+	t.Parallel()
+	cloud := startFakeProvider(t)
+	// A request reserves about 2 cents and costs 1, so the third doesn't fit.
+	const settings = "openrouter_models: fake/model, fake/other\nmonthly_limit: 5\nmonthly_limit_per_app: 0.035"
+	const body = `{"model":"fake/model","max_tokens":18000,"messages":[{"role":"user","content":"Reply OK"}]}`
+	orca := startOrcaWithSettings(t, settings, []string{"OPENROUTER_API_KEY=provider-key"}, "-openrouter_url="+cloud.url)
+	first, second := orca.createKey(t, "first"), orca.createKey(t, "second")
+	private := orca.createKey(t, "-local_only", "private")
+
+	steps := []struct {
+		name, path, key string
+		wantStatus      int
+	}{
+		{name: "first_request", path: "/v1/chat/completions", key: first, wantStatus: http.StatusOK},
+		{name: "other_format", path: "/v1/messages", key: first, wantStatus: http.StatusOK},
+		{name: "over_limit", path: "/v1/chat/completions", key: first, wantStatus: http.StatusPaymentRequired},
+		{name: "other_app_has_its_own_limit", path: "/v1/chat/completions", key: second, wantStatus: http.StatusOK},
+		{name: "local_only_app", path: "/v1/chat/completions", key: private, wantStatus: http.StatusForbidden},
+	}
+	paid := 0
+	for _, step := range steps {
+		status, reply := post(t, orca.address+step.path, bearer(step.key), body)
+		if status != step.wantStatus {
+			t.Errorf("%s: status = %d, want %d, reply: %s", step.name, status, step.wantStatus, reply)
+		}
+		if status != http.StatusOK {
+			continue
+		}
+		// The next request must not start before this one's real cost is known.
+		paid++
+		for start := time.Now(); strings.Count(orca.log.String(), "Request paid") < paid; time.Sleep(time.Millisecond) {
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("%s: orca did not record the cost after 5s", step.name)
+			}
+		}
+	}
+	if got, want := len(cloud.received()), 3; got != want {
+		t.Errorf("OpenRouter received %d requests, want %d", got, want)
+	}
+	for _, req := range cloud.received() {
+		if got, want := req.header.Get("Authorization"), "Bearer provider-key"; got != want {
+			t.Errorf("OpenRouter received Authorization = %q, want %q", got, want)
+		}
+	}
+	for _, secret := range []string{"orca_", "provider-key"} {
+		if strings.Contains(orca.log.String(), secret) {
+			t.Errorf("orca's log contains %q, want no keys in it", secret)
+		}
 	}
 }

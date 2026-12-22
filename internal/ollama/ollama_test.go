@@ -138,6 +138,21 @@ func TestMeasureSpeed(t *testing.T) {
 	}
 }
 
+func TestListedName(t *testing.T) {
+	for model, want := range map[string]string{
+		"small":                               "small:latest",
+		"small:8b":                            "small:8b",
+		"library/small":                       "small:latest",
+		"registry.ollama.ai/library/small:8b": "small:8b",
+		"me/small":                            "me/small:latest",
+		"localhost:5000/me/small":             "localhost:5000/me/small:latest",
+	} {
+		if got := listedName(model); got != want {
+			t.Errorf("listedName(%q) = %q, want %q", model, got, want)
+		}
+	}
+}
+
 func TestIsCloudModel(t *testing.T) {
 	tests := []struct {
 		model string

@@ -197,7 +197,7 @@ type received struct {
 	body   string
 }
 
-// fakeProvider stands in for Anthropic and Ollama. It answers "OK" in the format
+// fakeProvider stands in for Anthropic, OpenRouter and Ollama. It answers "OK" in the format
 // of the endpoint it is called on, and records each request. It ignores failed
 // writes, because they mean that Orca has gone, which the test notices by itself.
 type fakeProvider struct {
@@ -217,6 +217,9 @@ func startFakeProvider(t *testing.T) *fakeProvider {
 	})
 	mux.HandleFunc("POST /api/generate", func(w http.ResponseWriter, _ *http.Request) { // a speed test
 		io.WriteString(w, `{"prompt_eval_count":500,"prompt_eval_duration":1000000}`)
+	})
+	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) { // OpenRouter's prices
+		io.WriteString(w, `{"data":[{"id":"fake/model","context_length":100000,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000001","completion":"0.000001"}}]}`)
 	})
 	mux.HandleFunc("POST /v1/messages", p.answer(anthropicStream))
 	mux.HandleFunc("POST /v1/chat/completions", p.answer(openAIStream))
@@ -311,7 +314,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1,"cost":0.01}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -319,7 +322,7 @@ data: {"type":"message_stop"}
 `
 	openAIStream = `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"fake","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":null}]}
 
-data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"cost":0.01}}
 
 data: [DONE]
 

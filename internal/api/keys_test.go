@@ -13,7 +13,7 @@ import (
 	"github.com/ausosagie/orca/internal/keys"
 )
 
-const claudeRequest = `{"model":"claude-opus-5-5"}`
+const claudeRequest = `{"model":"claude-opus-5-5","max_tokens":10,"messages":[]}`
 
 // keyedOrca is a running Orca server with two apps.
 type keyedOrca struct {
@@ -43,6 +43,7 @@ func startKeyedOrca(t *testing.T, anthropicKey string) keyedOrca {
 		BatchModel:   "local",
 		Keys:         store,
 		AnthropicKey: anthropicKey,
+		Ledger:       newLedger(t, 1000, 1000),
 		Logger:       slog.New(slog.DiscardHandler),
 		FastModel:    "local",
 		MaxWait:      5 * time.Second,

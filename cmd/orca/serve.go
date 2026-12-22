@@ -20,6 +20,7 @@ import (
 	"github.com/ausosagie/orca/internal/config"
 	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
+	"github.com/ausosagie/orca/internal/spending"
 )
 
 // serve runs the Orca server until it fails or the user stops it.
@@ -32,6 +33,10 @@ func serve(args []string) error {
 	batchModel := flags.String("batch_model", "llama3.1:latest", "Ollama model that serves orca/batch")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
 	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
+	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
+	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas (default: none)")
+	monthlyLimit := flags.Float64(limitFlag, 0, "most that Orca's own API keys may spend in a month (UTC), in US dollars (default: nothing)")
+	monthlyLimitPerApp := flags.Float64(appLimitFlag, 0, "most that each app may spend of "+limitFlag+" (default: all of it)")
 	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for the fast model before Claude answers instead")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -49,16 +54,29 @@ func serve(args []string) error {
 		return err
 	}
 
-	anthropicAddress, err := parseHTTPURL(*anthropicURL)
+	anthropicAddress, err := parseCloudURL(*anthropicURL)
 	if err != nil {
 		return fmt.Errorf("invalid -anthropic_url: %w", err)
 	}
-	if anthropicAddress.Scheme != "https" && !api.IsThisDevice(anthropicAddress.Hostname()) {
-		return errors.New("invalid -anthropic_url: it must start with https://, so that prompts and keys are encrypted")
+	openRouterAddress, err := parseCloudURL(*openRouterURL)
+	if err != nil {
+		return fmt.Errorf("invalid -openrouter_url: %w", err)
 	}
-	anthropicKey := os.Getenv("ANTHROPIC_API_KEY")
-	if strings.Contains(anthropicKey, keys.Prefix) {
-		return errors.New("ANTHROPIC_API_KEY holds an Orca key, set it to a key from Anthropic before starting Orca")
+	anthropicKey, err := providerKey("ANTHROPIC_API_KEY", "sk-or-")
+	if err != nil {
+		return err
+	}
+	openRouterKey, err := providerKey("OPENROUTER_API_KEY", "sk-ant-")
+	if err != nil {
+		return err
+	}
+	cloudModels, err := parseOpenRouterModels(*openRouterModels)
+	if err != nil {
+		return fmt.Errorf("invalid -openrouter_models: %w", err)
+	}
+	limits, err := spendingLimits(flags, *monthlyLimit, *monthlyLimitPerApp)
+	if err != nil {
+		return err
 	}
 	ollamaAddress, err := parseHTTPURL(*ollamaURL)
 	if err != nil {
@@ -89,6 +107,15 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	var ledger *spending.Ledger // stays nil without a limit, so nothing can be spent
+	if limits.Total > 0 {
+		ledger, err = spending.Open(*configDir, limits)
+		if err != nil {
+			listener.Close()
+			return err
+		}
+		defer ledger.Close()
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	handler := api.New(api.Options{
 		AnthropicURL:       anthropicAddress,
@@ -96,6 +123,10 @@ func serve(args []string) error {
 		BatchModel:         *batchModel,
 		Keys:               store,
 		AnthropicKey:       anthropicKey,
+		OpenRouterModels:   cloudModels,
+		OpenRouterURL:      openRouterAddress,
+		OpenRouterKey:      openRouterKey,
+		Ledger:             ledger,
 		Logger:             logger,
 		ForwardClaudeLogin: *forwardLogin,
 		FastModel:          *fastModel,
@@ -121,6 +152,13 @@ func serve(args []string) error {
 		logger.Warn("There are no app keys, so any program on this device can use Orca", "config_dir", *configDir)
 	}
 
+	if len(cloudModels) > 0 && (openRouterKey == "" || ledger == nil) {
+		logger.Warn("OpenRouter is off, it needs OPENROUTER_API_KEY and " + limitFlag)
+	}
+	if ledger != nil {
+		logger.Info("Orca's own API keys have a spending limit", limitFlag, limits.Total, appLimitFlag, limits.PerApp, "openrouter_models", cloudModels)
+	}
+
 	// Measuring is slow, so requests are served in the meantime. It ends by
 	// itself, or when ctx is cancelled.
 	go func() {
@@ -143,6 +181,82 @@ func serve(args []string) error {
 		return fmt.Errorf("wait for open requests to finish: %w", err)
 	}
 	return nil
+}
+
+// Names of settings that messages mention.
+const (
+	limitFlag    = "monthly_limit"
+	appLimitFlag = "monthly_limit_per_app"
+)
+
+// spendingLimits checks the limits that the user set. An app's own limit is the
+// total if the user didn't choose one, but zero means zero.
+func spendingLimits(flags *flag.FlagSet, total, perApp float64) (spending.Limits, error) {
+	perAppIsSet := false
+	flags.Visit(func(f *flag.Flag) { perAppIsSet = perAppIsSet || f.Name == appLimitFlag })
+	if !perAppIsSet {
+		perApp = total
+	}
+	for _, limit := range []struct {
+		name    string
+		dollars float64
+	}{{name: limitFlag, dollars: total}, {name: appLimitFlag, dollars: perApp}} {
+		if !(limit.dollars >= 0 && limit.dollars <= maxLimit) { // also true if it is not a number
+			return spending.Limits{}, fmt.Errorf("invalid -%s: want a number of US dollars from 0 to %d, got %v", limit.name, maxLimit, limit.dollars)
+		}
+	}
+	return spending.Limits{Total: spending.Dollars(total), PerApp: spending.Dollars(perApp)}, nil
+}
+
+// maxLimit catches mistyped limits, such as one with a missing decimal point.
+const maxLimit = 10_000
+
+// parseOpenRouterModels splits a list of model names. It refuses names that let
+// OpenRouter pick the model, because the user should know what they pay for.
+func parseOpenRouterModels(list string) ([]string, error) {
+	var models []string
+	for name := range strings.SplitSeq(list, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		author, _, ok := strings.Cut(name, "/")
+		if !ok || author == "" || author == "orca" || strings.ContainsAny(name, "@ ") {
+			return nil, fmt.Errorf("%q is not the full name of an OpenRouter model, such as openai/gpt-5-mini", name)
+		}
+		if author == "openrouter" || strings.HasPrefix(name, "~") {
+			return nil, fmt.Errorf("%q can stand for different models, choose one model", name)
+		}
+		models = append(models, name)
+	}
+	return models, nil
+}
+
+// providerKey returns the provider's API key in an environment variable, or "" if
+// it isn't set. It refuses an Orca key, and a key with the prefix of the other
+// provider, because Orca would send it to the wrong company.
+func providerKey(variable, otherPrefix string) (string, error) {
+	key := os.Getenv(variable)
+	if strings.Contains(key, keys.Prefix) {
+		return "", fmt.Errorf("%s holds an Orca key, set it to the provider's key before starting Orca", variable)
+	}
+	if strings.Contains(key, otherPrefix) {
+		return "", fmt.Errorf("%s holds another provider's key", variable)
+	}
+	return key, nil
+}
+
+// parseCloudURL parses the address of a provider. Prompts and keys must be
+// encrypted on the way there, unless it is on this device.
+func parseCloudURL(raw string) (*url.URL, error) {
+	u, err := parseHTTPURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "https" && !api.IsThisDevice(u.Hostname()) {
+		return nil, errors.New("it must start with https://, so that prompts and keys are encrypted")
+	}
+	return u, nil
 }
 
 // parseHTTPURL parses a web address. Unlike url.Parse, it rejects addresses with

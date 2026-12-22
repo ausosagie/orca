@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/ausosagie/orca/internal/router"
 )
 
 // checkLocalRequest returns an error if a request can't safely go to a local
@@ -21,6 +19,12 @@ func checkLocalRequest(body []byte) error {
 	if err := json.Unmarshal(body, &request); err != nil {
 		return err
 	}
+	return checkTools(request)
+}
+
+// checkTools returns an error if a request has a tool that doesn't run in the
+// app. Providers run the others themselves, and may charge for them.
+func checkTools(request map[string]any) error {
 	for _, value := range fieldValues(request, "tools") {
 		tools, ok := value.([]any)
 		if !ok && value != nil {
@@ -35,7 +39,7 @@ func checkLocalRequest(body []byte) error {
 				switch kind {
 				case "custom", "function": // run by the app, in either API format
 				default:
-					return fmt.Errorf("tool type %v is not available with %s, which only uses tools that run in the app", kind, router.BatchModel)
+					return fmt.Errorf("tool type %v is not available with %v, only tools that run in the app are", kind, request["model"])
 				}
 			}
 		}

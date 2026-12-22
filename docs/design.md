@@ -2,7 +2,7 @@
 
 Orca is a self-hosted server that makes many models, on your own devices and in the cloud, look like one. Apps connect as they would to Ollama or Anthropic, and Orca picks the model for each request.
 
-**Status:** Phase 0 (testing the risky assumptions). Results go in `findings.md`.
+**Status:** Phase 1 (one device). Measurements go in `findings.md`.
 
 **Terms:** a *node* is a device offering models. An *app* is anything sending requests. One device can be both.
 
@@ -37,8 +37,8 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
   - `Connect`: a long-lived control stream for capabilities, heartbeats, load and job announcements.
   - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
 - **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
-- **No format translation in v1.** Anthropic-format requests go to Ollama or Anthropic. OpenAI-format requests go to Ollama or OpenRouter.
-- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), and SQLite for nodes, usage and routing decisions. The last isn't built yet.
+- **No format translation in v1.** Anthropic-format requests go to Ollama, Anthropic or OpenRouter. OpenAI-format requests go to Ollama or OpenRouter.
+- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and SQLite for nodes, usage and routing decisions. The last isn't built yet.
 
 ## How a request is routed
 
@@ -76,7 +76,8 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 - Never store or log credentials. Orca keeps only hashes of its own app keys.
 - Never pass an Orca key to a provider, or one provider's credential to another.
 - Use Orca's own provider keys only for apps that have an Orca key.
-- Never start a paid request once it could pass a spending limit, including when many arrive at once. (Spending limits aren't built yet.)
+- Never start a paid request once it could pass a spending limit, including when many arrive at once. Set aside its highest possible cost first, and count that if the real cost stays unknown.
+- Never pay with Orca's own keys without a limit, for a model whose price is unknown, or for a request option that could add to the cost.
 
 ## Build order
 

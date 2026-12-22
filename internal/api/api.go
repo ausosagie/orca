@@ -14,13 +14,16 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
+	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/router"
+	"github.com/ausosagie/orca/internal/spending"
 )
 
 const (
@@ -31,6 +34,8 @@ const (
 	// keyHeader carries an app's Orca key when the app also sends a credential
 	// for the provider.
 	keyHeader = "X-Orca-Key"
+
+	countTokensPath = "/v1/messages/count_tokens"
 )
 
 // Options configures a Server. AnthropicURL, OllamaURL, BatchModel, Keys and
@@ -45,6 +50,16 @@ type Options struct {
 	// AnthropicKey is Orca's own API key. It pays for requests from apps that
 	// have an Orca key and send no credential for Anthropic.
 	AnthropicKey string
+
+	// OpenRouterModels are the only OpenRouter models that apps may use. If there
+	// are any, OpenRouterURL is required. OpenRouterKey pays for them.
+	OpenRouterModels []string
+	OpenRouterURL    *url.URL
+	OpenRouterKey    string
+
+	// Ledger limits what Orca's own keys may spend. If it is nil, they may not
+	// spend anything.
+	Ledger *spending.Ledger
 
 	// ForwardClaudeLogin allows requests signed in with a Claude account, and
 	// not an API key, to be passed on to Anthropic. The sign-in is never stored
@@ -67,9 +82,16 @@ type Server struct {
 	ollama       *ollama.Client
 	batchModel   string
 	keys         *keys.Store
+	anthropicURL *url.URL
 	anthropicKey string
 	forwardLogin bool
 	logger       *slog.Logger
+
+	openRouterModels []string
+	openRouterURL    *url.URL
+	openRouterKey    string
+	openRouterPrices *prices.OpenRouter // nil if openRouterModels is empty
+	ledger           *spending.Ledger   // nil if Orca may not spend anything
 
 	fast          *fastModel   // nil if side requests always go to Claude
 	localRequests atomic.Int32 // requests that local models are working on
@@ -82,9 +104,18 @@ func New(opts Options) *Server {
 		ollama:       ollama.New(opts.OllamaURL),
 		batchModel:   opts.BatchModel,
 		keys:         opts.Keys,
+		anthropicURL: opts.AnthropicURL,
 		anthropicKey: opts.AnthropicKey,
 		forwardLogin: opts.ForwardClaudeLogin,
 		logger:       opts.Logger,
+
+		openRouterModels: opts.OpenRouterModels,
+		openRouterURL:    opts.OpenRouterURL,
+		openRouterKey:    opts.OpenRouterKey,
+		ledger:           opts.Ledger,
+	}
+	if len(opts.OpenRouterModels) > 0 {
+		s.openRouterPrices = prices.NewOpenRouter(opts.OpenRouterURL)
 	}
 	s.anthropic = s.newProxy(opts.AnthropicURL, "anthropic")
 	// Ollama never needs the app's credentials, so they stop here.
@@ -100,7 +131,7 @@ func New(opts Options) *Server {
 	}
 
 	s.mux.HandleFunc("POST /v1/messages", s.identified(s.serveMessages))
-	s.mux.HandleFunc("POST /v1/messages/count_tokens", s.identified(s.serveCountTokens))
+	s.mux.HandleFunc("POST "+countTokensPath, s.identified(s.serveCountTokens))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
 	return s
 }
@@ -164,16 +195,18 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 		if r.Context().Err() != nil {
 			return // the app disconnected, so nobody is waiting for a reply
 		}
-		s.sendToAnthropic(w, r, app)
+		s.sendToAnthropic(w, r, app, body, model)
+	case slices.Contains(s.openRouterModels, model):
+		s.sendToOpenRouter(w, r, app, body, model)
 	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s and Claude models", model, router.BatchModel))
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, s.availableModels("Claude models", router.BatchModel)))
 	}
 }
 
 // serveCountTokens handles token counting in Anthropic's format. Only prompts
 // for Claude may reach Anthropic, even to be counted.
 func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request, app keys.App) {
-	_, model, err := readRequest(r)
+	body, model, err := readRequest(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -186,7 +219,7 @@ func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request, app ke
 		s.refuseCloud(w, r, app, model)
 		return
 	}
-	s.sendToAnthropic(w, r, app)
+	s.sendToAnthropic(w, r, app, body, model)
 }
 
 // serveChatCompletions handles requests in OpenAI's format.
@@ -196,11 +229,14 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if model != router.BatchModel {
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, router.BatchModel))
-		return
+	switch {
+	case model == router.BatchModel:
+		s.sendToOllama(w, r, app, body)
+	case slices.Contains(s.openRouterModels, model):
+		s.sendToOpenRouter(w, r, app, body, model)
+	default:
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, s.availableModels(router.BatchModel)))
 	}
-	s.sendToOllama(w, r, app, body)
 }
 
 // answerFast answers a small side request with the local model. It reports
@@ -246,15 +282,23 @@ func (s *Server) refuseCloud(w http.ResponseWriter, r *http.Request, app keys.Ap
 
 // sendToAnthropic forwards a request as received, except that Orca's own API key
 // is added if the app has an Orca key and sent no other credential.
-func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app keys.App) {
+func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model string) {
 	if usesClaudeLogin(r.Header) && !s.forwardLogin {
 		writeError(w, r, http.StatusForbidden, "this request is signed in with a Claude account, start Orca with -forward_claude_login to allow that")
+		return
+	}
+	if hasOpenRouterKey(r.Header) {
+		writeError(w, r, http.StatusForbidden, "this request has a key for OpenRouter, which can't go to Anthropic, remove it or choose another model")
 		return
 	}
 	hasCredential := hasValue(r.Header, "Authorization") || hasValue(r.Header, "X-Api-Key")
 	if app.Name != "" && !hasCredential {
 		if s.anthropicKey == "" {
 			writeError(w, r, http.StatusForbidden, "Orca has no Anthropic API key, set ANTHROPIC_API_KEY before starting it")
+			return
+		}
+		if r.URL.Path != countTokensPath { // counting is free
+			s.payAnthropic(w, r, app, body, model)
 			return
 		}
 		r.Header.Set("X-Api-Key", s.anthropicKey)
@@ -305,6 +349,7 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			pr.Out.Trailer = nil // headers sent after the body, which takeKey doesn't check
 			for _, name := range withoutHeaders {
 				pr.Out.Header.Del(name)
 			}
@@ -414,11 +459,22 @@ func isClaudeModel(model string) bool {
 // Those requests carry an OAuth beta value, and a token that starts differently
 // from an API key.
 func usesClaudeLogin(h http.Header) bool {
-	credentials := append(h.Values("Authorization"), h.Values("X-Api-Key")...)
-	if strings.Contains(strings.Join(credentials, " "), "sk-ant-oat") {
+	if strings.Contains(credentials(h), "sk-ant-oat") {
 		return true
 	}
 	return hasValue(h, "Authorization") && strings.Contains(strings.Join(h.Values("Anthropic-Beta"), ","), "oauth")
+}
+
+// hasOpenRouterKey reports whether a request has a key that belongs to
+// OpenRouter.
+func hasOpenRouterKey(h http.Header) bool {
+	return strings.Contains(credentials(h), "sk-or-")
+}
+
+// credentials returns everything in the headers that carry a provider's
+// credential.
+func credentials(h http.Header) string {
+	return strings.Join(slices.Concat(h.Values("Authorization"), h.Values("X-Api-Key")), " ")
 }
 
 // checkSender returns an error if a web page could have sent a request. Any site

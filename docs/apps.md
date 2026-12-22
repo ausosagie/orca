@@ -20,12 +20,7 @@ orca keys delete openclaw
 
 An app can send its key as its normal API key, or in an `X-Orca-Key` header if it also has its own credential for Anthropic. Orca removes the key before passing a request on.
 
-When an app has an Orca key and sends no Anthropic credential, Orca uses its own. Set it before starting Orca:
-
-```sh
-export ANTHROPIC_API_KEY=...
-orca serve
-```
+When an app has an Orca key and sends no Anthropic credential, Orca can pay with its own Anthropic key. That needs a [spending limit](#paid-models-and-spending-limits).
 
 ## Settings
 
@@ -36,6 +31,37 @@ batch_model: llama3.1:latest
 fast_model: llama3.1:latest
 max_wait: 15s
 ```
+
+## Paid models and spending limits
+
+Orca can pay for Claude models with an Anthropic key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. Both are off until you set a monthly limit. Put the keys in Orca's environment:
+
+```sh
+export OPENROUTER_API_KEY=...
+export ANTHROPIC_API_KEY=...   # optional
+orca serve
+```
+
+Then add the limits, and the OpenRouter models that apps may use, to `orca.yaml`:
+
+```yaml
+monthly_limit: 5           # US dollars, for all apps together
+monthly_limit_per_app: 2   # US dollars, for each app
+openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
+```
+
+An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
+
+- **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead.
+- **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write.
+- **If a reply is cut off, the full amount set aside counts as spent**, because the real cost is unknown. This includes replies that you cancel.
+- **Requests are limited to text, images and tools that run in the app.** Orca refuses options that could add to the cost, such as web search, documents, backup models and faster processing.
+- **Limits don't cover an app's own credential**, such as your Claude sign-in.
+- **Months follow UTC.** Spending is kept in `spending.json`, next to `orca.yaml`. Only one Orca at a time can use it. If the file goes missing, Orca won't start. To start again from zero, stop Orca and delete `spending.lock` as well.
+- **A few providers don't count reasoning towards `max_tokens`.** Orca allows for a reasoning budget if the request sets one. Otherwise a reply from them can cost more than Orca set aside, and the real cost then counts.
+- **OpenRouter's own settings still apply.** Plugins that you turn on in your OpenRouter account can add costs that Orca can't foresee. A credit limit on the OpenRouter key is a good second safeguard.
+
+Anthropic has no API for its prices, so Orca has a built-in list. It refuses to pay for a Claude model that isn't on it.
 
 ## Claude Code
 
@@ -48,9 +74,25 @@ claude
 
 The last setting labels each request, which lets `fast_model` answer the small ones.
 
+To use an OpenRouter model instead of Claude, send only the Orca key and name the model:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4141
+export ANTHROPIC_AUTH_TOKEN=orca_...
+export ANTHROPIC_MODEL=qwen/qwen3-coder-next
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen/qwen3-coder-next
+claude
+```
+
+Models differ in how well they use Claude Code's tools. See [what was tested](findings.md#openrouter).
+
+**Free models** have names that end in `:free`. They still need an OpenRouter key and a `monthly_limit`. Without credits, OpenRouter allows 20 requests a minute and 50 a day, and Claude Code sends several for each task. Check your OpenRouter privacy settings first, because some free providers may keep your prompts.
+
 ## OpenClaw
 
-Tested with OpenClaw 2026.12.16. Add Orca as two providers in `openclaw.json`, one for each API format. Put the keys in OpenClaw's environment as `ORCA_KEY` and `ORCA_PRIVATE_KEY`.
+**If OpenClaw's chats already work without an API key, leave them as they are.** Chats sent through Orca need a paid one. Add only the `orcalocal` provider below, for background jobs, and leave out `agents` and `orca`.
+
+Tested with OpenClaw 2026.12.16. To send both through Orca, add it as two providers in `openclaw.json`, one for each API format. Put the keys in OpenClaw's environment as `ORCA_KEY` and `ORCA_PRIVATE_KEY`.
 
 ```json5
 {

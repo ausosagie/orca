@@ -1,10 +1,14 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ausosagie/orca/internal/spending"
 )
 
 func TestServeRejectsLeftoverArguments(t *testing.T) {
@@ -32,6 +36,7 @@ func TestServeRejectsUnsafeProviderSettings(t *testing.T) {
 		wantErr string
 	}{
 		{name: "orca_key_as_provider_key", key: "orca_secret", url: "https://api.anthropic.com", wantErr: "holds an Orca key"},
+		{name: "openrouter_key", key: "sk-or-secret", url: "https://api.anthropic.com", wantErr: "another provider's key"},
 		{name: "unencrypted", url: "http://api.anthropic.com", wantErr: "must start with https"},
 		{name: "unencrypted_on_this_device", url: "http://127.0.0.1:1", wantErr: "invalid port"}, // from -port=-1, so the address was accepted
 	}
@@ -54,6 +59,83 @@ func TestServeRejectsOllamaElsewhere(t *testing.T) {
 		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=" + address})
 		if err == nil || !strings.Contains(err.Error(), "must be on this device") {
 			t.Errorf("serve with Ollama at %s = %v, want an error that it must be on this device", address, err)
+		}
+	}
+}
+
+func TestServeRejectsUnsafeOpenRouterSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		key     string
+		flag    string
+		wantErr string
+	}{
+		{name: "orca_key_as_provider_key", key: "orca_secret", flag: "-monthly_limit=5", wantErr: "holds an Orca key"},
+		{name: "anthropic_key", key: "sk-ant-secret", flag: "-monthly_limit=5", wantErr: "another provider's key"},
+		{name: "unencrypted", flag: "-openrouter_url=http://openrouter.ai/api", wantErr: "must start with https"},
+		{name: "negative_limit", flag: "-monthly_limit=-1", wantErr: "invalid -monthly_limit"},
+		{name: "limit_not_a_number", flag: "-monthly_limit=NaN", wantErr: "invalid -monthly_limit"},
+		{name: "huge_limit", flag: "-monthly_limit=100000", wantErr: "invalid -monthly_limit"},
+		{name: "negative_app_limit", flag: "-monthly_limit_per_app=-1", wantErr: "invalid -monthly_limit_per_app"},
+		{name: "model_without_author", flag: "-openrouter_models=gpt-5-mini", wantErr: "not the full name"},
+		{name: "local_model_name", flag: "-openrouter_models=orca/batch", wantErr: "not the full name"},
+		{name: "model_with_preset", flag: "-openrouter_models=openai/gpt-5-mini@preset/x", wantErr: "not the full name"},
+		{name: "router", flag: "-openrouter_models=openai/gpt-5-mini,openrouter/auto", wantErr: "different models"},
+		{name: "alias", flag: "-openrouter_models=~openai/gpt-latest", wantErr: "different models"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("OPENROUTER_API_KEY", test.key)
+			err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), test.flag})
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("serve(%s) = %v, want an error containing %q", test.flag, err, test.wantErr)
+			}
+			if test.key != "" && strings.Contains(err.Error(), test.key) {
+				t.Errorf("serve = %v, want an error without the key", err)
+			}
+		})
+	}
+}
+
+func TestSpendingLimits(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want spending.Limits
+	}{
+		{name: "none", want: spending.Limits{}},
+		{name: "total_only", args: []string{"-monthly_limit=5"}, want: spending.Limits{Total: 5e9, PerApp: 5e9}},
+		{name: "both", args: []string{"-monthly_limit=5", "-monthly_limit_per_app=2"}, want: spending.Limits{Total: 5e9, PerApp: 2e9}},
+		{name: "zero_for_each_app", args: []string{"-monthly_limit=5", "-monthly_limit_per_app=0"}, want: spending.Limits{Total: 5e9}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			flags := flag.NewFlagSet("test", flag.ContinueOnError)
+			total, perApp := flags.Float64(limitFlag, 0, ""), flags.Float64(appLimitFlag, 0, "")
+			if err := flags.Parse(test.args); err != nil {
+				t.Fatalf("Parse(%q): %v", test.args, err)
+			}
+			got, err := spendingLimits(flags, *total, *perApp)
+			if err != nil {
+				t.Fatalf("spendingLimits with %q: %v", test.args, err)
+			}
+			if got != test.want {
+				t.Errorf("spendingLimits with %q = %+v, want %+v", test.args, got, test.want)
+			}
+		})
+	}
+}
+
+func TestParseOpenRouterModels(t *testing.T) {
+	for list, want := range map[string][]string{
+		"":                             nil,
+		"openai/gpt-5-mini":            {"openai/gpt-5-mini"},
+		" a/b , c/d:free,, ":           {"a/b", "c/d:free"},
+		"qwen/qwen3-coder,z-ai/glm-5 ": {"qwen/qwen3-coder", "z-ai/glm-5"},
+	} {
+		got, err := parseOpenRouterModels(list)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("parseOpenRouterModels(%q) = %q, %v, want %q", list, got, err, want)
 		}
 	}
 }

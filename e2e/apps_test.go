@@ -83,6 +83,41 @@ func TestClaudeCode(t *testing.T) {
 	}
 }
 
+// Orca refuses request fields that could add to the cost, so a Claude Code update
+// that sends a new one would stop it from working with OpenRouter.
+func TestClaudeCodeWithOpenRouter(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "claude")
+	cloud := startFakeProvider(t)
+	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	key := orca.createKey(t, "claude-code")
+	home := t.TempDir()
+
+	out, err := runApp(t, []string{
+		"HOME=" + home,
+		"CLAUDE_CONFIG_DIR=" + filepath.Join(home, "claude"),
+		"ANTHROPIC_AUTH_TOKEN=" + key,
+		"ANTHROPIC_BASE_URL=" + orca.address,
+		"ANTHROPIC_MODEL=fake/model",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL=fake/model",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", // no update checks or usage reports
+	}, "claude", "-p", "Reply with only the word OK.")
+	if err != nil {
+		t.Fatalf("Claude Code failed: %v\n%s", err, out)
+	}
+	// Claude Code first warns that it doesn't know the model.
+	if want := "\nOK"; !strings.HasSuffix("\n"+strings.TrimSpace(out), want) {
+		t.Errorf("Claude Code printed %q, want it to end with the line OK", out)
+	}
+	if n := len(cloud.received()); n == 0 {
+		t.Error("OpenRouter received no requests, want Claude Code's prompt")
+	}
+	if got := cloud.orcaKeyHeaders(); len(got) > 0 {
+		t.Errorf("OpenRouter received Orca keys in headers %q, want none", got)
+	}
+}
+
 // openClawEnv writes settings that connect OpenClaw to Orca, and returns the
 // environment to run it in. It turns tools off, as docs/apps.md recommends for
 // local models.

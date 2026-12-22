@@ -66,6 +66,20 @@ Added during Phase 1, with OpenClaw 2026.12.16, a new agent and an empty workspa
 - **OpenClaw's setting for smaller local prompts barely helped.** The request shrank by 2%.
 - **OpenClaw doesn't label its requests**, unlike Claude Code. Orca can tell its uses apart only by app key and model name.
 
+## OpenRouter
+
+Added during Phase 1, on 2026-12-21, with free models only. Every request went through Orca.
+
+| Request | Model | Result |
+|---|---|---|
+| OpenAI and Anthropic format, streamed and not | `nvidia/nemotron-3-ultra-550b-a55b:free` | Correct, in under 1 s |
+| Tool call | The same | Correct |
+| Claude Code reading a small file | The same | Correct, in 3 s |
+| Short prompt | `google/gemma-4-31b-it:free`, `z-ai/glm-5.3:free` | Refused as too busy (429) |
+
+- **Both formats report the cost**, including at the end of a stream. That is how Orca corrects its spending.
+- **Not tested with a paid model:** whether the reported cost matches the bill, and whether OpenRouter respects the highest price that Orca sends.
+
 ## What this means for Phase 1
 
 - **Route by request class first.** `auxiliary` requests are the first candidates for local models.

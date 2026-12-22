@@ -22,12 +22,13 @@ func estimatedTokens(body []byte) int {
 	if err := decoder.Decode(&request); err != nil {
 		return len(body) // the worst case: one token for each byte
 	}
-	return valueTokens(request)
+	return valueTokens(request, true)
 }
 
 // valueTokens estimates a decoded JSON value, including the words and symbols
-// that hold it together when it becomes part of a prompt.
-func valueTokens(value any) int {
+// that hold it together when it becomes part of a prompt. Images only count as
+// such where mayHaveImages is true. Elsewhere they are ordinary text.
+func valueTokens(value any, mayHaveImages bool) int {
 	switch value := value.(type) {
 	case string:
 		return textTokens(value)
@@ -36,16 +37,21 @@ func valueTokens(value any) int {
 	case []any:
 		tokens := 1
 		for _, item := range value {
-			tokens += 1 + valueTokens(item)
+			tokens += 1 + valueTokens(item, mayHaveImages)
 		}
 		return tokens
 	case map[string]any:
-		if kind := value["type"]; kind == "image" || kind == "image_url" {
-			return imageTokens
-		}
+		isImage := mayHaveImages && (value["type"] == "image" || value["type"] == "image_url")
 		tokens := 1
 		for name, item := range value {
-			tokens += 2 + textTokens(name) + valueTokens(item)
+			switch {
+			case isImage && (name == "source" || name == "image_url"):
+				tokens += imageTokens
+			case name == "input" || name == "tools": // a tool's own data
+				tokens += 2 + textTokens(name) + valueTokens(item, false)
+			default:
+				tokens += 2 + textTokens(name) + valueTokens(item, mayHaveImages)
+			}
 		}
 		return tokens
 	default: // true, false or null

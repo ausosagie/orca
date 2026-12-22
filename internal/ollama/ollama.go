@@ -61,10 +61,7 @@ func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
 // LoadedContextLength returns how many tokens the model can hold as it is loaded
 // now. It reports false if the model isn't loaded.
 func (c *Client) LoadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
-	// Ollama lists models with a tag, even when they were requested without one.
-	if !strings.Contains(model, ":") {
-		model += ":latest"
-	}
+	model = listedName(model)
 	var resp struct {
 		Models []struct {
 			Name          string `json:"name"`
@@ -84,6 +81,18 @@ func (c *Client) LoadedContextLength(ctx context.Context, model string) (length 
 		return m.ContextLength, true, nil
 	}
 	return 0, false, nil
+}
+
+// listedName returns the name that Ollama lists a model under. It leaves out the
+// default registry and library, and always has a tag.
+func listedName(model string) string {
+	model = strings.TrimPrefix(model, "registry.ollama.ai/")
+	model = strings.TrimPrefix(model, "library/")
+	// A colon before the last slash belongs to a registry's port.
+	if !strings.Contains(model[strings.LastIndex(model, "/")+1:], ":") {
+		model += ":latest"
+	}
+	return model
 }
 
 // call sends in as JSON and decodes the JSON reply into out. Either may be nil,
