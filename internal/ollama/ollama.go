@@ -1,0 +1,112 @@
+// Package ollama asks an Ollama server about its models.
+package ollama
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// Client talks to one Ollama server. It is safe for concurrent use.
+type Client struct {
+	baseURL *url.URL
+	http    *http.Client
+}
+
+// New returns a client for the Ollama server at baseURL.
+func New(baseURL *url.URL) *Client {
+	// There is no timeout here because loading a large model can take minutes.
+	// Callers set limits through the context instead.
+	return &Client{baseURL: baseURL, http: &http.Client{}}
+}
+
+// ContextLength returns how many tokens the model can hold as currently loaded,
+// which can be far fewer than the model supports. It loads the model with
+// Ollama's default settings if needed, so the call may be slow.
+func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
+	if length, ok, err := c.loadedContextLength(ctx, model); err != nil || ok {
+		return length, err
+	}
+	// A generate request without a prompt only loads the model.
+	if err := c.call(ctx, http.MethodPost, "/api/generate", map[string]any{"model": model}, nil); err != nil {
+		return 0, fmt.Errorf("load %q: %w", model, err)
+	}
+	length, ok, err := c.loadedContextLength(ctx, model)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("model %q did not stay loaded", model)
+	}
+	return length, nil
+}
+
+// loadedContextLength reports false if the model isn't loaded.
+func (c *Client) loadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
+	// Ollama lists models with a tag, even when they were requested without one.
+	if !strings.Contains(model, ":") {
+		model += ":latest"
+	}
+	var resp struct {
+		Models []struct {
+			Name          string `json:"name"`
+			ContextLength int    `json:"context_length"`
+		} `json:"models"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/api/ps", nil, &resp); err != nil {
+		return 0, false, fmt.Errorf("list loaded models: %w", err)
+	}
+	for _, m := range resp.Models {
+		if m.Name != model {
+			continue
+		}
+		if m.ContextLength <= 0 {
+			return 0, false, fmt.Errorf("no context length reported for %q", model)
+		}
+		return m.ContextLength, true, nil
+	}
+	return 0, false, nil
+}
+
+// call sends in as JSON and decodes the JSON reply into out. Either may be nil,
+// meaning no request body or an ignored reply.
+func (c *Client) call(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		encoded, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL.JoinPath(path).String(), body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	reply, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read reply from %s: %w", path, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s returned %s: %s", path, resp.Status, bytes.TrimSpace(reply))
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(reply, out); err != nil {
+		return fmt.Errorf("decode reply from %s: %w", path, err)
+	}
+	return nil
+}
