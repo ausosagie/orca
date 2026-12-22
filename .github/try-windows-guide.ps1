@@ -95,7 +95,7 @@ Assert ($env:ANTHROPIC_API_KEY -eq 'sk-ant-test') 'the Anthropic key is wrong'
 # The file may not end with a new line, and what is in it must stay.
 Invoke-Expression (Get-Block $apps '$lines =') # does nothing without OpenClaw
 New-Item -ItemType Directory "$HOME\.openclaw" | Out-Null
-Set-Content -NoNewline "$HOME\.openclaw\.env" 'OLD=1'
+[IO.File]::WriteAllText("$HOME\.openclaw\.env", 'OLD=1')
 Invoke-Expression (Get-Block $apps '$lines =')
 $saved = @(Get-Content "$HOME\.openclaw\.env" | Where-Object { $_ })
 Assert ($saved.Count -eq 3 -and $saved[0] -eq 'OLD=1') 'the .env file has the wrong lines'
