@@ -27,10 +27,13 @@ When an app has an Orca key and sends no Anthropic credential, Orca can pay with
 Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`. Flags on the command line win.
 
 ```yaml
-batch_model: llama3.1:latest
-fast_model: llama3.1:latest
-max_wait: 15s
+batch_model: gemma4:26b-a4b-it-qat
+batch_thinking: false
 ```
+
+- **`batch_model`** answers `orca/batch` requests. See [how two local models compare](findings.md#gemma-4-26b-compared-with-llama31).
+- **`batch_thinking: false`** makes a model that thinks first answer sooner. It applies only to `orca/batch` requests that don't use tools, because Gemma 4 can add stray text to its replies when it uses tools without thinking. Some models always think.
+- **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). Set it only if there is enough memory for both models.
 
 ## Paid models and spending limits
 

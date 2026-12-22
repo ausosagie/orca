@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -45,6 +46,45 @@ func checkTools(request map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// usesTools reports whether a request, in either API format, offers the model any
+// tools or contains the result of one.
+func usesTools(body []byte) bool {
+	var request map[string]any
+	if err := json.Unmarshal(body, &request); err != nil {
+		return false
+	}
+	for _, value := range fieldValues(request, "tools") {
+		if tools, ok := value.([]any); ok && len(tools) > 0 {
+			return true
+		}
+	}
+	for _, value := range fieldValues(request, "messages") {
+		messages, _ := value.([]any) // Ollama refuses any other type
+		for _, message := range messages {
+			if fields, ok := message.(map[string]any); ok && hasToolResult(fields) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasToolResult reports whether a message contains the result of a tool.
+func hasToolResult(message map[string]any) bool {
+	if slices.Contains(fieldValues(message, "role"), any("tool")) { // OpenAI's format
+		return true
+	}
+	for _, content := range fieldValues(message, "content") {
+		blocks, _ := content.([]any) // plain text has no results
+		for _, block := range blocks {
+			if fields, ok := block.(map[string]any); ok && slices.Contains(fieldValues(fields, "type"), any("tool_result")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isTextOnly reports whether a request in Anthropic's format has nothing but

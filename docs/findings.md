@@ -66,6 +66,25 @@ Added during Phase 1, with OpenClaw 2026.12.16, a new agent and an empty workspa
 - **OpenClaw's setting for smaller local prompts barely helped.** The request shrank by 2%.
 - **OpenClaw doesn't label its requests**, unlike Claude Code. Orca can tell its uses apart only by app key and model name.
 
+## Gemma 4 26B compared with llama3.1
+
+Added during Phase 1, on 2026-12-21, on battery power. Gemma is `gemma4:26b-a4b-it-qat` with thinking on, its default. These are small tests, mostly with one try per prompt.
+
+| Test | llama3.1 (8B) | Gemma 4 26B |
+|---|---|---|
+| Reading about 6,400 tokens | 38 s | 20 s |
+| Writing | 19 tokens/s | 33 tokens/s |
+| Choosing the right one of 8 tools, or none | 6 of 9 | 9 of 9 |
+| One-sentence summaries with the key facts | 3 of 4 | 4 of 4 |
+| OpenClaw jobs: summary, reading a file, "What is 2+2?" | 2 of 3, 22–31 s each | 3 of 3, 16–26 s each |
+| Memory with a 32,768-token context | 9 GB | 15 GB |
+
+- **llama3.1 called a tool for every question that needed none.**
+- **Gemma leaves little room for anything else.** Free memory fell to 16%, and macOS moved about 7 GB to disk.
+- **Turning thinking off makes short answers much faster.** Summaries took 1.2 s instead of 11 s, and all 4 were still right.
+- **Without thinking, Gemma can leave stray text after using a tool.** Replaying OpenClaw's own request gave replies starting with `thought <channel|>` in 11 of 20 tries, and in 0 of 6 with thinking on. Requests with no tools or results had none in 40 tries. The same request without its tool list, but with the tool's result, had it in 9 of 12. `batch_thinking: false` therefore skips requests that offer tools or contain a tool's result.
+- **In OpenAI's format, Ollama prefers `reasoning` to `reasoning_effort`.** Orca sets both.
+
 ## OpenRouter
 
 Added during Phase 1, on 2026-12-21, with free models only. Every request went through Orca.

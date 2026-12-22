@@ -31,6 +31,7 @@ func serve(args []string) error {
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
 	batchModel := flags.String("batch_model", "llama3.1:latest", "Ollama model that serves orca/batch")
+	batchThinking := flags.Bool("batch_thinking", true, "let the batch model think before it answers; false applies only to requests that don't use tools")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
 	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
@@ -121,6 +122,7 @@ func serve(args []string) error {
 		AnthropicURL:       anthropicAddress,
 		OllamaURL:          ollamaAddress,
 		BatchModel:         *batchModel,
+		NoBatchThinking:    !*batchThinking,
 		Keys:               store,
 		AnthropicKey:       anthropicKey,
 		OpenRouterModels:   cloudModels,

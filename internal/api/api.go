@@ -47,6 +47,11 @@ type Options struct {
 	Keys         *keys.Store
 	Logger       *slog.Logger
 
+	// NoBatchThinking asks Ollama not to let BatchModel think before it answers
+	// orca/batch requests that don't use tools, whatever the app asks for. Some
+	// models always think. Otherwise the app or the model decides.
+	NoBatchThinking bool
+
 	// AnthropicKey is Orca's own API key. It pays for requests from apps that
 	// have an Orca key and send no credential for Anthropic.
 	AnthropicKey string
@@ -81,6 +86,7 @@ type Server struct {
 	local        *httputil.ReverseProxy
 	ollama       *ollama.Client
 	batchModel   string
+	noThinking   bool // applies to orca/batch requests that don't use tools
 	keys         *keys.Store
 	anthropicURL *url.URL
 	anthropicKey string
@@ -103,6 +109,7 @@ func New(opts Options) *Server {
 		mux:          http.NewServeMux(),
 		ollama:       ollama.New(opts.OllamaURL),
 		batchModel:   opts.BatchModel,
+		noThinking:   opts.NoBatchThinking,
 		keys:         opts.Keys,
 		anthropicURL: opts.AnthropicURL,
 		anthropicKey: opts.AnthropicKey,
@@ -338,6 +345,15 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Without thinking, some models leave stray markers in their reply after using
+	// a tool, as in "thought\n<channel|>Done".
+	if s.noThinking && !usesTools(body) {
+		body, err = withoutThinking(body)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	setBody(r, body)
 	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
 	s.local.ServeHTTP(w, r)
@@ -429,21 +445,42 @@ func setBody(r *http.Request, body []byte) {
 // withModel returns a copy of a JSON request body that asks for another model.
 // Every other field keeps its value.
 func withModel(body []byte, model string) ([]byte, error) {
+	return withFields(body, map[string]any{"model": model})
+}
+
+// withoutThinking returns a copy of a JSON request body, in either API format,
+// that tells Ollama not to let the model think first. Models that can't think
+// accept it too.
+func withoutThinking(body []byte) ([]byte, error) {
+	return withFields(body, map[string]any{
+		"thinking":         map[string]string{"type": "disabled"}, // Anthropic's format
+		"reasoning_effort": "none",                                // OpenAI's format
+		// Ollama also reads this one in OpenAI's format, and prefers it to
+		// reasoning_effort.
+		"reasoning": map[string]string{"effort": "none"},
+	})
+}
+
+// withFields returns a copy of a JSON object with some fields set to new values.
+// Every other field keeps its value.
+func withFields(body []byte, values map[string]any) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil {
 		return nil, err
 	}
-	name, err := json.Marshal(model)
-	if err != nil {
-		return nil, err
-	}
-	// Ollama ignores case in field names, so "Model" could override the choice.
-	for field := range fields {
-		if strings.EqualFold(field, "model") {
-			delete(fields, field)
+	for name, value := range values {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
 		}
+		// Ollama ignores case in field names, so "Model" could override "model".
+		for field := range fields {
+			if strings.EqualFold(field, name) {
+				delete(fields, field)
+			}
+		}
+		fields[name] = raw
 	}
-	fields["model"] = name
 	return json.Marshal(fields)
 }
 

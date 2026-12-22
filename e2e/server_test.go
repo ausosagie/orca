@@ -116,6 +116,32 @@ func TestClaudeLoginNeedsOptIn(t *testing.T) {
 	}
 }
 
+func TestBatchThinkingFromSettings(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		settings string
+		wantOff  bool
+	}{
+		{settings: ""},
+		{settings: "batch_thinking: false", wantOff: true},
+	}
+	for _, test := range tests {
+		local := startFakeProvider(t)
+		orca := startOrcaWithSettings(t, test.settings, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+		if status, reply := post(t, orca.address+"/v1/chat/completions", nil, batchRequest); status != http.StatusOK {
+			t.Errorf("With settings %q: reply = %d %s, want %d", test.settings, status, reply, http.StatusOK)
+		}
+		requests := local.received()
+		if len(requests) != 1 {
+			t.Errorf("With settings %q: local model received %d requests, want 1", test.settings, len(requests))
+			continue
+		}
+		if got := strings.Contains(requests[0].body, `"reasoning_effort":"none"`); got != test.wantOff {
+			t.Errorf("With settings %q: request turns thinking off = %t, want %t: %s", test.settings, got, test.wantOff, requests[0].body)
+		}
+	}
+}
+
 func TestFastModelFromSettings(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)

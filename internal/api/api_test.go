@@ -245,6 +245,91 @@ func TestBatchRequestStaysLocal(t *testing.T) {
 	}
 }
 
+// Decoding a number into a float64 would round a large one, such as an ID.
+func TestLargeNumbersKeepTheirValue(t *testing.T) {
+	const number = "9007199254740993"
+	body, err := withFields([]byte(`{"model":"orca/batch","seed":`+number+`}`), map[string]any{"model": "local"})
+	if err != nil {
+		t.Fatalf("withFields: %v", err)
+	}
+	if !strings.Contains(string(body), number) {
+		t.Errorf("withFields = %s, want it to contain %s", body, number)
+	}
+}
+
+func TestBatchThinking(t *testing.T) {
+	// The thinking request asks for thinking in every way that Ollama understands.
+	const (
+		plain    = `{"model":"orca/batch","temperature":0.5}`
+		thinking = `{"model":"orca/batch","temperature":0.5,"thinking":{"type":"enabled","budget_tokens":2000},"Thinking":{"type":"adaptive"},"reasoning_effort":"high","Reasoning_Effort":"low","reasoning":{"effort":"high"},"REASONING":{"effort":"low"}}`
+		off      = `{"model":"local","temperature":0.5,"thinking":{"type":"disabled"},"reasoning_effort":"none","reasoning":{"effort":"none"}}`
+		tools    = `{"model":"orca/batch","reasoning_effort":"high","Tools":[{"type":"function","name":"read"}]}`
+		untyped  = `{"model":"orca/batch","tools":[{"name":"read","input_schema":{}}]}`
+		result   = `{"model":"orca/batch","messages":[{"role":"user","content":"Hi"},{"role":"tool","tool_call_id":"1","content":"Done"}]}`
+		block    = `{"model":"orca/batch","messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"tool_result","tool_use_id":"1","content":"Done"}]}]}`
+		chat     = `{"model":"orca/batch","temperature":0.5,"messages":[{"role":"user","content":[{"type":"text","text":"What is a tool_result?"}]}]}`
+		noTools  = `{"model":"orca/batch","temperature":0.5,"tools":[]}`
+	)
+	local := func(body string) string { return strings.Replace(body, "orca/batch", "local", 1) }
+	// canonical makes equal JSON objects equal strings.
+	canonical := func(t *testing.T, body string) string {
+		t.Helper()
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(body), &fields); err != nil {
+			t.Fatalf("Decoding %s: %v", body, err)
+		}
+		sorted, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(sorted)
+	}
+	tests := []struct {
+		name       string
+		noThinking bool
+		body       string
+		want       string
+	}{
+		{name: "app_decides", body: thinking, want: local(thinking)},
+		{name: "nothing_added", body: plain, want: local(plain)},
+		{name: "off", noThinking: true, body: plain, want: off},
+		{name: "off_overrides_app", noThinking: true, body: thinking, want: off},
+		{name: "tools_keep_thinking", noThinking: true, body: tools, want: local(tools)},
+		{name: "tool_without_type", noThinking: true, body: untyped, want: local(untyped)},
+		{name: "openai_tool_result", noThinking: true, body: result, want: local(result)},
+		{name: "anthropic_tool_result", noThinking: true, body: block, want: local(block)},
+		{name: "messages_without_tools", noThinking: true, body: chat, want: strings.Replace(off, "{", `{"messages":[{"role":"user","content":[{"type":"text","text":"What is a tool_result?"}]}],`, 1)},
+		{name: "empty_tool_list", noThinking: true, body: noTools, want: strings.Replace(off, "{", `{"tools":[],`, 1)},
+	}
+	for _, test := range tests {
+		for endpoint, path := range map[string]string{"messages": "/v1/messages", "chat": "/v1/chat/completions"} {
+			t.Run(test.name+"_"+endpoint, func(t *testing.T) {
+				ollama := newFakeProvider(t)
+				server := httptest.NewServer(New(Options{
+					AnthropicURL:    newFakeProvider(t).url,
+					OllamaURL:       ollama.url,
+					BatchModel:      "local",
+					NoBatchThinking: test.noThinking,
+					Keys:            newKeyStore(t),
+					Logger:          slog.New(slog.DiscardHandler),
+				}))
+				defer server.Close()
+
+				if resp, reply := post(t, server.URL+path, test.body, nil); resp.StatusCode != http.StatusOK {
+					t.Fatalf("POST %s = %d %s, want %d", path, resp.StatusCode, reply, http.StatusOK)
+				}
+				requests := ollama.received()
+				if len(requests) != 1 {
+					t.Fatalf("Ollama received %d requests, want 1", len(requests))
+				}
+				if got, want := canonical(t, requests[0].body), canonical(t, test.want); got != want {
+					t.Errorf("Ollama received %s, want %s", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestInvalidRequests(t *testing.T) {
 	tests := []struct {
 		name string

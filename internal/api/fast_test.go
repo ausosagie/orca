@@ -49,6 +49,7 @@ func startFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait time.D
 		ForwardClaudeLogin: true,
 		FastModel:          "local",
 		MaxWait:            maxWait,
+		NoBatchThinking:    true, // must not affect the fast model
 	})
 	if err := orca.MeasureLocalModels(t.Context()); err != nil {
 		t.Fatalf("Measuring the fake local model: %v", err)
@@ -99,6 +100,9 @@ func TestFastRequestAnsweredLocally(t *testing.T) {
 				if h := requests[0].header.Get(name); h != "" {
 					t.Errorf("Ollama received %s = %q, want it removed", name, h)
 				}
+			}
+			if body := requests[0].body; strings.Contains(body, "reasoning_effort") {
+				t.Errorf("Ollama received %s, want no thinking settings", body)
 			}
 		})
 	}
