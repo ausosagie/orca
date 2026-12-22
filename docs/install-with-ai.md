@@ -16,25 +16,12 @@ If you don't know which system they have, ask. Orca isn't tested on Linux.
 - **If you can run commands on their computer,** do the steps yourself. Say what each one changes, and check its result before the next.
 - **If you can't,** give one step at a time and ask for the output. Say which Terminal or PowerShell window to use.
 - **Don't guess.** If a command or setting isn't in the guide, in [Connecting apps](https://raw.githubusercontent.com/ausosagie/orca/main/docs/apps.md) or in `orca serve -help`, say that you aren't sure.
-- **On Windows, use PowerShell** on Windows itself, not Command Prompt, Git Bash or WSL. If your own commands run in another shell, run the guide's commands through `powershell.exe`. The commands in Connecting apps are for a Mac: write `$env:NAME = "value"` in place of `export NAME=value`.
+- **On Windows, use PowerShell** on Windows itself, not Command Prompt, Git Bash or WSL. If your own commands run in another shell, run the guide's commands through `powershell.exe`. Connecting apps has a PowerShell version of each command that differs.
 - **Stop when the local test works** (step 5). Then ask whether they want to connect an app.
 
 ## Rules
 
-1. **Never ask for a key, and never print one.** This covers Orca keys and keys from Anthropic, Google and OpenRouter. Don't run plain `orca keys create`, because it prints the key. Use the command in step 6 of the guide, which saves it to a file. For a provider's key, have the person run this themselves, not in the chat. In Terminal on a Mac:
-
-   ```sh
-   (umask 077; read -rs 'key?Paste the key and press Return: '; print -r -- "$key" > ~/.orca-openrouter-key)
-   ```
-
-   In PowerShell on Windows:
-
-   ```powershell
-   $key = Read-Host -AsSecureString 'Paste the key and press Enter'
-   [Net.NetworkCredential]::new('', $key).Password | Set-Content -Encoding ascii "$HOME\.orca-openrouter-key"
-   ```
-
-   Later commands can read it with `$(cat ~/.orca-openrouter-key)`, in either one.
+1. **Never ask for a key, and never print one.** This covers Orca keys and keys from Anthropic, Google and OpenRouter. Don't run plain `orca keys create`, because it prints the key. Use the command in step 6 of the guide, or the one under App keys in Connecting apps for other apps. Both save it to a file. For a provider's key, have the person run the command under [Paid models](https://raw.githubusercontent.com/ausosagie/orca/main/docs/apps.md) in Connecting apps themselves, not in the chat. It saves the key to a file without showing it.
 2. **Ask before** downloading a model (give its size), installing Go or Ollama, stopping a program that you didn't start, or changing an app's settings.
 3. **Don't overwrite their files.** Look at `orca.yaml`, `~/.zshrc` on a Mac, and app settings before you change them, and add to what is there.
 4. **Paid models are off by default. Leave them off** unless the person asks. If they do, agree on a `monthly_limit` in US dollars first.

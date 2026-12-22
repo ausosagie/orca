@@ -113,7 +113,7 @@ This sends Claude Code through Orca with the account it already uses, so `orca s
 
 These settings last only for that command. Plain `claude` still connects directly, even when Orca is off.
 
-[Connecting apps](apps.md) covers the VS Code extension, OpenClaw, Antigravity, paid models and spending limits.
+[Connecting apps](apps.md) covers the VS Code extension, OpenClaw, Antigravity, OpenRouter, paid models and spending limits.
 
 ## If something goes wrong
 

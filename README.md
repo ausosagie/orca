@@ -26,7 +26,7 @@ The installation guides for [Mac](docs/install.md) and [Windows](docs/install-wi
 
 > Read https://raw.githubusercontent.com/ausosagie/orca/main/docs/install-with-ai.md and help me set up Orca on my computer.
 
-If you already have [Go](https://go.dev/dl/) 1.25 or later and Ollama, this uses only a local model, so it costs nothing. These commands are for a Mac:
+If you already have [Go](https://go.dev/dl/) 1.25 or later and Ollama, this uses only a local model, so it costs nothing. These commands are for a Mac. For a PC, see the [Windows guide](docs/install-windows.md).
 
 ```sh
 ollama pull llama3.1
@@ -73,7 +73,7 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 ## Learn more
 
 - Installing on a [Mac](docs/install.md) or on [Windows](docs/install-windows.md): setup, common problems, updating and removing
-- [Connecting apps](docs/apps.md): setup for Claude Code, OpenClaw and the Antigravity CLI, keys, settings and spending limits
+- [Connecting apps](docs/apps.md): setup on Mac and Windows for Claude Code, OpenClaw, the Antigravity CLI and OpenRouter, keys, settings and spending limits
 - [Design](docs/design.md): how Orca works, and the rules it must follow
 - [Findings](docs/findings.md): measurements of local models and apps
 

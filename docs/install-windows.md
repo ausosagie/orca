@@ -97,8 +97,8 @@ This sends Claude Code through Orca with the account it already uses, so `orca s
 
    ```powershell
    $keyFile = "$HOME\.orca-claude-code-key"
-   if (Test-Path $keyFile) { "You already have $keyFile" } else {
-     (orca keys create claude-code) -match '^Key for' -replace '^Key for .*: ' | Set-Content -Encoding ascii $keyFile
+   if (cat $keyFile -ErrorAction Ignore) { "You already have $keyFile" } else {
+     @(orca keys create claude-code) -match '^Key for' -replace '^Key for .*: ' | Set-Content -Encoding ascii $keyFile
    }
    ```
 
@@ -121,7 +121,7 @@ This sends Claude Code through Orca with the account it already uses, so `orca s
 
 These settings last until you close that window. In a new one, plain `claude` connects directly, even when Orca is off.
 
-[Connecting apps](apps.md) covers the VS Code extension, other apps, paid models and spending limits. Its commands are for a Mac. In PowerShell, write `$env:NAME = "value"` in place of `export NAME=value`.
+[Connecting apps](apps.md) covers the VS Code extension, OpenClaw, Antigravity, OpenRouter, paid models and spending limits, with commands for PowerShell.
 
 ## If something goes wrong
 

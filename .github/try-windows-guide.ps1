@@ -1,11 +1,13 @@
-# Runs commands from the Windows guides as they are written there, in the
-# PowerShell that comes with Windows. There is no Ollama, so it checks only that
-# a request gets as far as looking for the local model.
+# Runs commands from the guides as they are written there, in the PowerShell that
+# comes with Windows. There is no Ollama, so it checks only that a request gets as
+# far as looking for the local model. The apps aren't installed either, so it checks
+# only the keys and settings that they would get.
+if (-not $env:GITHUB_ACTIONS) { throw 'This changes real settings and keys, so it runs only on GitHub' }
 $ErrorActionPreference = 'Stop'
 
-function Get-Block($file, $containing) {
+function Get-Block($file, $containing, $language = 'powershell') {
   $text = (Get-Content -Raw $file) -replace "`r", ''
-  $found = @([regex]::Matches($text, '(?ms)^ *```powershell\n(.*?)^ *```') |
+  $found = @([regex]::Matches($text, "(?ms)^ *``````$language\n(.*?)^ *``````") |
     ForEach-Object { $_.Groups[1].Value } | Where-Object { $_.Contains($containing) })
   if ($found.Count -ne 1) { throw "$file has $($found.Count) blocks with '$containing', want 1" }
   $found[0]
@@ -53,6 +55,59 @@ try {
 } finally {
   Stop-Process $orca
 }
+
+# The commands in Connecting apps, with stand-ins for the apps and for typing a key.
+$apps = 'docs/apps.md'
+function claude {}
+function agy {}
+function Read-Host { ConvertTo-SecureString 'sk-or-test' -AsPlainText -Force }
+
+Invoke-Expression (Get-Block $apps '$app =')
+$key = Get-Content "$HOME\.orca-antigravity-key"
+Assert ($key -match '^orca_\w+$') 'the antigravity key file is wrong'
+Invoke-Expression (Get-Block $apps '$app =')
+Assert ((Get-Content "$HOME\.orca-antigravity-key") -eq $key) 'the second run changed the antigravity key'
+Invoke-Expression ((Get-Block $apps '$app =') -replace '"antigravity"', '"private"' -replace 'create \$app', 'create -local_only $app')
+Assert ("$(orca keys list)" -match 'private\s+local only') 'the local-only key may use cloud models'
+# Orca refuses a name that is taken. That must not leave something like a key.
+Remove-Item "$HOME\.orca-private-key"
+Invoke-Expression ((Get-Block $apps '$app =') -replace '"antigravity"', '"private"')
+Assert (-not (Get-Content "$HOME\.orca-private-key" -ErrorAction Ignore)) 'a failed command saved a key'
+Invoke-Expression (Get-Block $apps 'GOOGLE_GEMINI_BASE_URL')
+Assert ($env:GEMINI_API_KEY -eq $key) 'agy would get the wrong key'
+
+$env:ANTHROPIC_CUSTOM_HEADERS = ''
+Invoke-Expression (Get-Block $apps 'ANTHROPIC_CUSTOM_HEADERS')
+Assert ($env:ANTHROPIC_CUSTOM_HEADERS -eq "X-Orca-Key: $(Get-Content $savedKey)") 'the header in Connecting apps is wrong'
+Invoke-Expression (Get-Block $apps 'ANTHROPIC_AUTH_TOKEN')
+Assert ($env:ANTHROPIC_AUTH_TOKEN -eq (Get-Content $savedKey)) 'Claude Code would get the wrong key'
+
+Invoke-Expression (Get-Block $apps 'Read-Host')
+function Read-Host { ConvertTo-SecureString 'another-key' -AsPlainText -Force }
+Invoke-Expression (Get-Block $apps 'Read-Host') # must keep the first key
+'google-test' | Set-Content "$HOME\.orca-gemini-key"
+'sk-ant-test' | Set-Content "$HOME\.orca-anthropic-key"
+Invoke-Expression ((Get-Block $apps '$env:OPENROUTER_API_KEY') -replace '(?m)^orca serve$', '')
+Assert ($env:OPENROUTER_API_KEY -eq 'sk-or-test') 'the OpenRouter key is wrong'
+Assert ($env:GEMINI_API_KEY -eq 'google-test') 'the Gemini key is wrong'
+Assert ($env:ANTHROPIC_API_KEY -eq 'sk-ant-test') 'the Anthropic key is wrong'
+
+# The file may not end with a new line, and what is in it must stay.
+Invoke-Expression (Get-Block $apps '$lines =') # does nothing without OpenClaw
+New-Item -ItemType Directory "$HOME\.openclaw" | Out-Null
+Set-Content -NoNewline "$HOME\.openclaw\.env" 'OLD=1'
+Invoke-Expression (Get-Block $apps '$lines =')
+$saved = @(Get-Content "$HOME\.openclaw\.env" | Where-Object { $_ })
+Assert ($saved.Count -eq 3 -and $saved[0] -eq 'OLD=1') 'the .env file has the wrong lines'
+Assert ($saved[1] -match '^ORCA_KEY=orca_\w+$') 'ORCA_KEY is wrong'
+Assert ($saved[2] -match '^ORCA_PRIVATE_KEY=orca_\w+$') 'ORCA_PRIVATE_KEY is wrong'
+Assert ("$(orca keys list)" -match 'openclaw-private\s+local only') 'openclaw-private may use cloud models'
+
+# OpenClaw must get the two empty options, which keep a private job private.
+function openclaw { node -e 'console.log(process.argv.slice(1).join(String.fromCharCode(10)))' -- @args }
+$got = @(Invoke-Expression (Get-Block $apps 'openclaw automations create' 'sh'))
+Assert ($got -contains '--fallbacks=' -and $got -contains '--tools=') "OpenClaw would get: $got"
+Assert ($got -contains '0 7 * * *') "OpenClaw would get: $got"
 
 # The checks in the AI guide. Programs that aren't installed are normal.
 $ErrorActionPreference = 'Continue'

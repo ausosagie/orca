@@ -1,21 +1,44 @@
 # Connecting apps to Orca
 
-Orca currently accepts connections only from the device it runs on, at `http://127.0.0.1:4141`.
+Orca accepts connections only from the device it runs on, at `http://127.0.0.1:4141`.
+
+**On Windows,** use PowerShell. Where a command differs, there is a version for each system, and the others work on both. `~` is your user folder on both.
+
+- **Use a new PowerShell window for each app, and another for Orca.** `$env:` settings last until you close the window, and some apps use the same names for different keys.
+- **Install the apps on Windows itself, not in WSL.** By default, an app in WSL can't reach Orca at this address.
+- **The apps haven't been tried with Orca on Windows yet.** Only the PowerShell commands for keys and settings are tested there, automatically. The versions named below were tested on a Mac.
 
 ## App keys
 
-Give each app its own key:
+Give each app its own key. These commands save one in a file and don't show it. Put the app's name in the first line.
+
+On a Mac:
 
 ```sh
-orca keys create claude-code
-orca keys create openclaw
-orca keys create -local_only openclaw-private
+app=antigravity
+[ -s ~/.orca-$app-key ] && echo "You already have a key for $app" ||
+  (umask 077; orca keys create $app | sed -n 's/^Key for .*: //p' > ~/.orca-$app-key)
+```
+
+On Windows:
+
+```powershell
+$app = "antigravity"
+$keyFile = "$HOME\.orca-$app-key"
+if (cat $keyFile -ErrorAction Ignore) { "You already have a key for $app" } else {
+  @(orca keys create $app) -match '^Key for' -replace '^Key for .*: ' | Set-Content -Encoding ascii $keyFile
+}
+```
+
+**For an app that must stay local,** write `-local_only $app` in place of `$app` after `create`. This doesn't change a key that the app already has. To replace a key, run `orca keys delete` with the app's name, delete the key's file, and create it again. The list shows which apps may use cloud models:
+
+```sh
 orca keys list
-orca keys delete openclaw
+orca keys delete antigravity
 ```
 
 - Orca shows a key once and stores only its hash.
-- `-local_only` goes before the app name. Orca refuses that app's requests for cloud models.
+- With `-local_only`, Orca refuses that app's requests for cloud models.
 - Until you create the first key, any app on this device can use Orca. After that, every app needs a key.
 
 An app can send its key as its normal API key, or in an `X-Orca-Key` header if it also has its own credential for Anthropic. Orca removes the key before passing a request on.
@@ -26,7 +49,7 @@ When an app has an Orca key and sends no Anthropic credential, Orca can pay with
 
 ## Settings
 
-Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`, and on Windows it is `%LOCALAPPDATA%\orca\orca.yaml`. Flags on the command line win.
+Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`, and on Windows it is `%LOCALAPPDATA%\orca\orca.yaml`. Flags on the command line win, and changes to the file apply after a restart.
 
 ```yaml
 batch_model: gemma4:26b-a4b-it-qat
@@ -75,18 +98,30 @@ This shows whether Orca is running, what its own API keys spent, and where each 
 
 ## Paid models and spending limits
 
-Orca can pay for Claude models with an Anthropic key, for Gemini models with a Google key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. All are off until you set a monthly limit. Put the keys in Orca's environment:
+Orca can pay for Claude models with an Anthropic key, for Gemini models with a Google key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. All are off until you set a monthly limit.
+
+**1. Save each provider's key in a file.** This asks for the key and doesn't show it. For another provider, change `openrouter` in the first line to `gemini` or `anthropic`. To replace a saved key, delete its file first.
+
+On a Mac:
 
 ```sh
-export OPENROUTER_API_KEY=...
-export ANTHROPIC_API_KEY=...
-export GEMINI_API_KEY=...
-orca serve
+provider=openrouter
+[ -s ~/.orca-$provider-key ] && echo "You already have a key for $provider" ||
+  (umask 077; read -rs "key?Paste the $provider key and press Return: "; print -r -- "$key" > ~/.orca-$provider-key)
 ```
 
-Leave out the ones you don't need. The Gemini key is for apps that use Gemini's API format.
+On Windows:
 
-Then add the limits, and the OpenRouter models that apps may use, to `orca.yaml`:
+```powershell
+$provider = "openrouter"
+$keyFile = "$HOME\.orca-$provider-key"
+if (cat $keyFile -ErrorAction Ignore) { "You already have a key for $provider" } else {
+  $key = Read-Host -AsSecureString "Paste the $provider key and press Enter"
+  [Net.NetworkCredential]::new('', $key).Password | Set-Content -Encoding ascii $keyFile
+}
+```
+
+**2. Add the limits to `orca.yaml`,** and the OpenRouter models that apps may use:
 
 ```yaml
 monthly_limit: 5           # US dollars, for all apps together
@@ -94,7 +129,32 @@ monthly_limit_per_app: 2   # US dollars, for each app
 openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
 ```
 
+**3. Start Orca with the keys.** Leave out the ones that you don't have. The Gemini key is for apps that use Gemini's API format.
+
+On a Mac:
+
+```sh
+OPENROUTER_API_KEY=$(cat ~/.orca-openrouter-key) \
+GEMINI_API_KEY=$(cat ~/.orca-gemini-key) \
+ANTHROPIC_API_KEY=$(cat ~/.orca-anthropic-key) orca serve
+```
+
+On Windows:
+
+```powershell
+$env:OPENROUTER_API_KEY = cat ~/.orca-openrouter-key
+$env:GEMINI_API_KEY = cat ~/.orca-gemini-key
+$env:ANTHROPIC_API_KEY = cat ~/.orca-anthropic-key
+orca serve
+```
+
+### OpenRouter models
+
 An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
+
+**Free models** have names that end in `:free`. They still need an OpenRouter key and a `monthly_limit`. Without credits, OpenRouter allows 20 requests a minute and 50 a day, and apps such as Claude Code send several for each task. Check your OpenRouter privacy settings first, because some free providers may keep your prompts.
+
+### How the limits work
 
 - **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead, unless the app asked for [`orca/auto`](#letting-orca-choose).
 - **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write. Requests for Gemini models must set `maxOutputTokens`.
@@ -109,16 +169,28 @@ Anthropic and Google have no API for their prices, so Orca has built-in lists. I
 
 ## Claude Code
 
+[Create a key](#app-keys) named `claude-code`. If Claude Code signs in with a Claude account, also add `forward_claude_login: true` to `orca.yaml` and restart Orca. Orca passes the sign-in on to Anthropic, and never stores or logs it.
+
+On a Mac:
+
 ```sh
-export ANTHROPIC_BASE_URL=http://127.0.0.1:4141
-export ANTHROPIC_CUSTOM_HEADERS="X-Orca-Key: orca_..."
-export CLAUDE_CODE_GATEWAY_HINT_HEADERS=1
+ANTHROPIC_BASE_URL=http://127.0.0.1:4141 \
+ANTHROPIC_CUSTOM_HEADERS="X-Orca-Key: $(cat ~/.orca-claude-code-key)" \
+CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 claude
+```
+
+On Windows:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4141"
+$env:ANTHROPIC_CUSTOM_HEADERS = "X-Orca-Key: $(cat ~/.orca-claude-code-key)"
+$env:CLAUDE_CODE_GATEWAY_HINT_HEADERS = "1"
 claude
 ```
 
 The last setting labels each request, which lets `fast_model` answer the small ones.
 
-For the **VS Code extension**, add the same three settings to VS Code's user `settings.json`, then open a new Claude session:
+For the **VS Code extension**, press Cmd+Shift+P (Ctrl+Shift+P on Windows) and choose **Preferences: Open User Settings (JSON)**. Add the same three settings, then open a new Claude session:
 
 ```json
 "claudeCode.environmentVariables": [
@@ -128,38 +200,60 @@ For the **VS Code extension**, add the same three settings to VS Code's user `se
 ]
 ```
 
-If Claude Code signs in with a Claude account, start Orca with `forward_claude_login: true` in `orca.yaml`. Orca passes the sign-in on to Anthropic, and never stores or logs it.
+To copy the key without showing it, run `tr -d '\n' < ~/.orca-claude-code-key | pbcopy` on a Mac, or `cat ~/.orca-claude-code-key | Set-Clipboard` on Windows.
 
-To use an OpenRouter model instead of Claude, send only the Orca key and name the model:
+### Claude Code with an OpenRouter model
+
+To use an [OpenRouter model](#openrouter-models) instead of Claude, send only the Orca key and name the model.
+
+On a Mac:
 
 ```sh
-export ANTHROPIC_BASE_URL=http://127.0.0.1:4141
-export ANTHROPIC_AUTH_TOKEN=orca_...
-export ANTHROPIC_MODEL=qwen/qwen3-coder-next
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen/qwen3-coder-next
+ANTHROPIC_BASE_URL=http://127.0.0.1:4141 \
+ANTHROPIC_AUTH_TOKEN=$(cat ~/.orca-claude-code-key) \
+ANTHROPIC_MODEL=qwen/qwen3-coder-next \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen/qwen3-coder-next claude
+```
+
+On Windows, in a new window:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4141"
+$env:ANTHROPIC_AUTH_TOKEN = cat ~/.orca-claude-code-key
+$env:ANTHROPIC_MODEL = "qwen/qwen3-coder-next"
+$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "qwen/qwen3-coder-next"
 claude
 ```
 
 Models differ in how well they use Claude Code's tools. See [what was tested](findings.md#openrouter).
-
-**Free models** have names that end in `:free`. They still need an OpenRouter key and a `monthly_limit`. Without credits, OpenRouter allows 20 requests a minute and 50 a day, and Claude Code sends several for each task. Check your OpenRouter privacy settings first, because some free providers may keep your prompts.
 
 ## Antigravity CLI
 
 The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app has no setting for another address. Tested with `agy` 1.6.2. Only Gemini 4 Hydrogen was tested with Google itself, the others with a fake server.
 
 1. Start Orca with Google's key in `GEMINI_API_KEY`, and set a [spending limit](#paid-models-and-spending-limits).
-2. Create a key with `orca keys create antigravity`.
-3. Add this to `~/.gemini/antigravity-cli/settings.json`:
+2. [Create a key](#app-keys) named `antigravity`.
+3. Add this to `~/.gemini/antigravity-cli/settings.json`, or create the file:
 
    ```json
    { "modelProvider": "gemini" }
    ```
 
-4. Start `agy` with the Orca key in place of Google's. Setting it for this command only keeps the two keys apart:
+4. Start `agy` with the Orca key in place of Google's, in a different window from Orca.
+
+   On a Mac:
 
    ```sh
-   GEMINI_API_KEY=orca_... GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141 agy --model gemini-4-hydrogen-low
+   GEMINI_API_KEY=$(cat ~/.orca-antigravity-key) \
+   GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141 agy --model gemini-4-hydrogen-low
+   ```
+
+   On Windows:
+
+   ```powershell
+   $env:GEMINI_API_KEY = cat ~/.orca-antigravity-key
+   $env:GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:4141"
+   agy --model gemini-4-hydrogen-low
    ```
 
 - **Allow for about $0.60 for each running request** with Gemini 4 Hydrogen, or $1.20 with Neon. `agy` asks for up to 65,536 output tokens, so Orca sets that much aside until the reply ends. A long conversation adds up to $0.19 for each 100 KB with Hydrogen, or $0.38 with Neon. Real costs are usually far lower, but a reply that you cancel counts in full.
@@ -249,7 +343,32 @@ config = LocalOpenAIAgentConfig(
 
 **If OpenClaw's chats already work without an API key, leave them as they are.** Chats sent through Orca need a paid one. Add only the `orcalocal` provider below, for background jobs, and leave out `agents` and `orca`.
 
-Tested with OpenClaw 2026.12.16. To send both through Orca, add it as two providers in `openclaw.json`, one for each API format. Put the keys in OpenClaw's environment as `ORCA_KEY` and `ORCA_PRIVATE_KEY`.
+Tested with OpenClaw 2026.12.17.
+
+**1. Create the keys.** This adds them to `~/.openclaw/.env`, which OpenClaw reads when it starts. Leave out the line with `ORCA_KEY` if you only want background jobs.
+
+On a Mac:
+
+```sh
+(umask 077; {
+  echo
+  orca keys create openclaw | sed -n 's/^Key for .*: /ORCA_KEY=/p'
+  orca keys create -local_only openclaw-private | sed -n 's/^Key for .*: /ORCA_PRIVATE_KEY=/p'
+} >> ~/.openclaw/.env) && chmod 600 ~/.openclaw/.env
+```
+
+On Windows:
+
+```powershell
+if (-not (Test-Path "$HOME\.openclaw")) { "Set up OpenClaw first" } else {
+  $lines = @('')
+  $lines += @(orca keys create openclaw) -match '^Key for' -replace '^Key for .*: ', 'ORCA_KEY='
+  $lines += @(orca keys create -local_only openclaw-private) -match '^Key for' -replace '^Key for .*: ', 'ORCA_PRIVATE_KEY='
+  Add-Content -Encoding ascii "$HOME\.openclaw\.env" $lines
+}
+```
+
+**2. Add Orca to `~/.openclaw/openclaw.json`** as two providers, one for each API format:
 
 ```json5
 {
@@ -280,13 +399,14 @@ Tested with OpenClaw 2026.12.16. To send both through Orca, add it as two provid
 }
 ```
 
-Then choose the local model for jobs that can wait and don't need tools:
+**3. Restart OpenClaw** with `openclaw gateway restart`.
+
+**4. Choose the local model** for jobs that can wait and don't need tools. This is one line, for both systems:
 
 ```sh
-openclaw automations create "0 7 * * *" "Write a one-line reminder to review today's plan." \
-  --name "Morning reminder" --session isolated \
-  --model orcalocal/orca/batch --fallbacks "" --light-context --tools ""
+openclaw automations create "0 7 * * *" "Write a one-line reminder to review today's plan." --name "Morning reminder" --session isolated --model orcalocal/orca/batch --fallbacks= --light-context --tools=
 ```
 
 - **Turn off tools and use the light context.** They make up most of OpenClaw's prompt, and small local models use tools badly. See the timings in [findings.md](findings.md#openclaw).
-- **Keep `--fallbacks ""` on private jobs.** Orca keeps a local-only key's requests on this device, but it can't stop OpenClaw from retrying with another provider.
+- **Keep `--fallbacks=` on private jobs,** with nothing after the `=`. Windows PowerShell would drop an empty `""`. Orca keeps a local-only key's requests on this device, but it can't stop OpenClaw from retrying with another provider.
+- **On Windows, choose OpenClaw's native gateway.** One that runs in WSL can't reach Orca by default.

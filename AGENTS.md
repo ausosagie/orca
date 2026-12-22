@@ -8,6 +8,7 @@ Orca is a local gateway for AI models, written in Go. Apps connect to it as they
 
 - `docs/design.md`, especially **Rules that must hold**, before changing routing, keys, credentials, spending or translation.
 - `.claude/skills/go-style/SKILL.md` before writing Go. It is plain Markdown and applies whichever tool you are.
+- `.claude/skills/e2e/SKILL.md` before running or changing the end-to-end tests.
 - `docs/apps.md` for how each app connects, and `docs/findings.md` for measurements. Look there before measuring something again.
 
 ## Commands
@@ -22,9 +23,9 @@ go test ./internal/api -run 'TestGeminiRefusals/local_model'   # one test, or on
 go test -count=1 ./e2e -apps -v                         # also the real apps on this device, about 35 s
 ```
 
-- The first test commands are independent, so run them at the same time.
-- `-apps` needs `claude`, `openclaw`, `agy`, a running Ollama and `llama3.1`. Tests for a missing app are skipped, which isn't a pass. Cloud providers are still fake.
-- GitHub runs the tests on macOS and Windows after every push to `main`. It also runs the commands in `docs/install-windows.md`, through `.github/try-windows-guide.ps1`, so change the two together.
+- `gofmt` and `go vet`, the Windows `go vet`, the unit tests and `./e2e` don't depend on each other, so run them at the same time.
+- `-apps` needs `claude`, `openclaw` and `agy` on `PATH` (`agy` installs to `~/.local/bin` on a Mac), a running Ollama and `llama3.1`. Tests for a missing app are skipped, which isn't a pass. Cloud providers are still fake.
+- GitHub runs the tests on macOS and Windows after every push to `main`. It also runs PowerShell commands from `docs/install-windows.md`, `docs/install-with-ai.md` and `docs/apps.md`, through `.github/try-windows-guide.ps1`, so change that script together with them.
 
 ## How a request flows
 
@@ -32,9 +33,9 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 2. `api.go` refuses requests from web pages, takes the Orca key out of the headers or address, and looks up the app (`internal/keys`).
 3. One handler for each API format picks a destination by model name: `serveMessages` (Anthropic), `serveChatCompletions` (OpenAI) and `serveGemini` (Gemini).
 4. The request goes to one of these:
-   - `sendToAnthropic`: byte for byte, with the app's own credential, or paid for with Orca's key
+   - `sendToAnthropic`: byte for byte apart from the exceptions in `docs/design.md`, with the app's own credential, or paid for with Orca's key
    - `sendToOllama`: only if the whole prompt fits, because Ollama cuts long prompts without saying so
-   - `sendToGemini`: paid for by Orca, and only in Gemini's format
+   - `sendToGemini`: paid for by Orca, and only for requests that are already in Gemini's format
    - `sendToOpenRouter`: paid for by Orca, and only for models that the user allowed
    - `serveAuto` (`auto.go`): chooses between Ollama and OpenRouter, and tries the other one if the first fails before replying
    - `servePlan` (`plan.go`): the same, but tries `plan_model` first while the Antigravity CLI plans
@@ -58,7 +59,7 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 
 ## Safety on this device
 
-- **Don't stop or restart an Orca that you didn't start.** One may be running on port 4141, and your own session may go through it. For tests, use another port and a temporary folder: `orca serve -port=4199 -config_dir="$(mktemp -d)"`.
+- **Don't stop or restart an Orca that you didn't start.** One may be running on port 4141, and your own session may go through it. For tests, use a temporary folder and a port that nothing else uses, for example `orca serve -port=4199 -config_dir="$(mktemp -d)"`.
 - **Never read or change the user's real settings** in tests: Orca's own folder, `~/.claude`, `~/.openclaw` or `~/.gemini`. Give each app a temporary home folder.
 - **Ask first** before anything that costs money, uses a real provider account, or downloads a model.
 - **Never print a key.** Pass it from its file, as in `$(cat file)`.
@@ -66,7 +67,7 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 ## Before you commit
 
 1. Run the commands above, except the single test. Include `-apps` after changing routing, keys, settings, streaming or translation.
-2. Have the change reviewed. Each file in `.claude/agents/` describes one reviewer with one job. If your tool can't start them as separate agents, follow the ones that apply yourself, one at a time:
+2. Have the change reviewed. Each file in `.claude/agents/` describes one reviewer with one job. If your tool can't start them as separate agents, follow the ones that apply yourself, one at a time. Don't change the code until all of them have reported, so that they review the same version.
 
    | Change | Reviewer |
    |---|---|
