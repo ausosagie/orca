@@ -10,16 +10,19 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/ausosagie/orca/internal/api"
+	"github.com/ausosagie/orca/internal/config"
 	"github.com/ausosagie/orca/internal/ollama"
 )
 
 // serve runs the Orca server until it fails or the user stops it.
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
+	configDir := configDirFlag(flags)
 	port := flags.Int("port", 4141, "local port to listen on")
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
@@ -34,6 +37,13 @@ func serve(args []string) error {
 	// behind, so leftover arguments can't be ignored.
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q (to turn a setting off, write -name=false)", flags.Arg(0))
+	}
+
+	if err := checkConfigDir(*configDir); err != nil {
+		return err
+	}
+	if err := config.Apply(flags, filepath.Join(*configDir, "orca.yaml")); err != nil {
+		return err
 	}
 
 	anthropicAddress, err := parseHTTPURL(*anthropicURL)
@@ -51,7 +61,16 @@ func serve(args []string) error {
 		}
 	}
 
-	// Orca has no app keys yet, so only this device may connect. Opening the
+	store, err := openStore(*configDir)
+	if err != nil {
+		return err
+	}
+	apps, err := store.Apps()
+	if err != nil {
+		return err
+	}
+
+	// Traffic isn't encrypted yet, so only this device may connect. Opening the
 	// port first means a port that is already in use is reported right away.
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
@@ -62,6 +81,8 @@ func serve(args []string) error {
 		AnthropicURL:       anthropicAddress,
 		OllamaURL:          ollamaAddress,
 		BatchModel:         *batchModel,
+		Keys:               store,
+		AnthropicKey:       os.Getenv("ANTHROPIC_API_KEY"),
 		Logger:             logger,
 		ForwardClaudeLogin: *forwardLogin,
 		FastModel:          *fastModel,
@@ -82,7 +103,7 @@ func serve(args []string) error {
 	go func() {
 		serveErr <- server.Serve(listener)
 	}()
-	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "batch_model", *batchModel)
+	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "batch_model", *batchModel, "app_keys", len(apps))
 
 	// Measuring is slow, so requests are served in the meantime. It ends by
 	// itself, or when ctx is cancelled.

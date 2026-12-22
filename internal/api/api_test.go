@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ausosagie/orca/internal/keys"
 )
 
 // received is a request that reached a fake provider.
@@ -90,6 +93,12 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
+// newKeyStore returns a store with no app keys in it.
+func newKeyStore(t *testing.T) *keys.Store {
+	t.Helper()
+	return keys.NewStore(filepath.Join(t.TempDir(), "keys.json"))
+}
+
 // startOrca runs Orca on a test server and returns its address.
 func startOrca(t *testing.T, anthropic, ollama *url.URL, forwardLogin bool) string {
 	t.Helper()
@@ -97,6 +106,7 @@ func startOrca(t *testing.T, anthropic, ollama *url.URL, forwardLogin bool) stri
 		AnthropicURL:       anthropic,
 		OllamaURL:          ollama,
 		BatchModel:         "local",
+		Keys:               newKeyStore(t),
 		ForwardClaudeLogin: forwardLogin,
 		Logger:             slog.New(slog.DiscardHandler),
 	}))

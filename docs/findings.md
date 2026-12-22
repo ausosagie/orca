@@ -47,6 +47,21 @@ Added during Phase 1. The `auxiliary` request seen so far asks for a session tit
 - **llama3.1's titles are usable but follow the instructions loosely.** Some were too long ("Set Up Postgres in Docker Compose and Add a Healthcheck") or vague ("Checkout Test").
 - **Ollama's own API does enforce the format.** `gemma3` gave valid JSON in 2 of 2 tries there. Using it would need format translation, which v1 avoids.
 
+## OpenClaw
+
+Added during Phase 1, with OpenClaw 2026.12.16, a new agent and an empty workspace. Real workspaces add more to the prompt. Both API formats work with only a custom provider in its settings. Each time below comes from one run with llama3.1 (8B) on this Mac.
+
+| Request | Prompt | Result |
+|---|---|---|
+| First turn, 17 tools | 7,818 tokens (36 KB) | First word after 60 s |
+| Second turn, same instructions | 7,901 tokens, 2,969 of them cached | First word after 82 s |
+| Summary, tools off and no workspace files | About 10 KB | Whole OpenClaw run took 26 s, using two model calls |
+
+- **Conversations are too slow for this Mac.** Caching didn't make the second turn faster.
+- **llama3.1 handles the tools badly.** Asked "What is 2+2?", it called the tool for asking the user a question. With tools off it still tried one, then gave a correct summary.
+- **OpenClaw's setting for smaller local prompts barely helped.** The request shrank by 2%.
+- **OpenClaw doesn't label its requests**, unlike Claude Code. Orca can tell its uses apart only by app key and model name.
+
 ## What this means for Phase 1
 
 - **Route by request class first.** `auxiliary` requests are the first candidates for local models.

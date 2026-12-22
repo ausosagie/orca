@@ -3,6 +3,7 @@
 // Usage:
 //
 //	orca serve [flags]
+//	orca keys create|list|delete [flags] [app name]
 //
 // Run "orca serve -help" for the flags.
 package main
@@ -27,7 +28,9 @@ func run(args []string) error {
 	switch args[0] {
 	case "serve":
 		return serve(args[1:])
+	case "keys":
+		return manageKeys(args[1:], os.Stdout)
 	default:
-		return fmt.Errorf("unknown command %q, try: orca serve", args[0])
+		return fmt.Errorf("unknown command %q, available: serve, keys", args[0])
 	}
 }

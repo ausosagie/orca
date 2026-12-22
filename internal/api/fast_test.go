@@ -43,6 +43,7 @@ func startFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait time.D
 		AnthropicURL:       anthropic.url,
 		OllamaURL:          ollama.url,
 		BatchModel:         "local",
+		Keys:               newKeyStore(t),
 		Logger:             slog.New(slog.DiscardHandler),
 		ForwardClaudeLogin: true,
 		FastModel:          "local",
