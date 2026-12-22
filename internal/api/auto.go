@@ -12,32 +12,33 @@ import (
 	"time"
 
 	"github.com/ausosagie/orca/internal/keys"
-	"github.com/ausosagie/orca/internal/router"
 )
 
 // serveAuto handles a request that leaves the choice of model to Orca. It picks
 // the local batch model or the first OpenRouter model, and tries the other one if
 // that fails before replying.
-func (s *Server) serveAuto(w http.ResponseWriter, r *http.Request, app keys.App, body []byte) {
+func (s *Server) serveAuto(w http.ResponseWriter, r *http.Request, req appRequest) {
 	sendLocal := func(w http.ResponseWriter, r *http.Request) {
-		s.sendToOllama(w, r, app, body, router.AutoModel)
+		s.sendToOllama(w, r, req)
 	}
-	if !app.AllowCloud || app.Name == "" || s.openRouterKey == "" || s.ledger == nil || len(s.openRouterModels) == 0 {
+	if !req.app.AllowCloud || req.app.Name == "" || s.openRouterKey == "" || s.ledger == nil || len(s.openRouterModels) == 0 {
 		sendLocal(w, r)
 		return
 	}
 	model := s.openRouterModels[0]
-	cloudBody, err := withModel(body, model)
+	cloudReq := req
+	var err error
+	cloudReq.body, err = withModel(req.body, model)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	sendCloud := func(w http.ResponseWriter, r *http.Request) {
-		s.sendToOpenRouter(w, r, app, cloudBody, model, router.AutoModel)
+		s.sendToOpenRouter(w, r, cloudReq, model)
 	}
 
-	local, reason := s.checkAuto(r.Context(), app, body)
-	s.logger.Info("Choosing a model", "app", app.Name, "local", local, "reason", reason)
+	local, reason := s.checkAuto(r.Context(), req.app, req.body)
+	s.logger.Info("Choosing a model", "app", req.app.Name, "local", local, "reason", reason)
 	switch local {
 	case localFirst:
 		s.sendToEither(w, r, sendLocal, sendCloud)

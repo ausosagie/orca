@@ -37,7 +37,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
   - `Connect`: a long-lived control stream for capabilities, heartbeats, load and job announcements.
   - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
 - **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
-- **No format translation in v1.** Anthropic-format requests go to Ollama, Anthropic or OpenRouter. OpenAI-format requests go to Ollama or OpenRouter. Gemini-format requests go only to Google.
+- **API formats:** a request is forwarded as it is if the model accepts the app's format. Otherwise Orca translates it, as described [below](#translating-between-api-formats).
 - **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and `usage/` for one line about each request, in a file for each month. SQLite may replace the last one when there are several devices.
 
 ## How a request is routed
@@ -58,6 +58,23 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 ### Built so far
 
 `orca/auto` chooses between the batch model and one OpenRouter model, by privacy, prompt size, predicted wait and whether the local model is busy. A conversation keeps its model, and the other model is the fallback. Roles, strategies and Claude aren't part of that choice yet.
+
+### Translating between API formats
+
+Orca has one internal format, Anthropic's Messages, and translates every other format only to and from that one. Adding a format therefore doesn't depend on how many there are. Anthropic's was chosen because Ollama, OpenRouter and Anthropic all accept it, and because it has a place for reasoning, and for images and errors in tool results. OpenAI's Chat Completions has no standard way to carry those.
+
+| App's format | Forwarded as it is to | Translated for |
+|---|---|---|
+| Anthropic | Anthropic, Ollama, OpenRouter | |
+| OpenAI | Ollama, OpenRouter | |
+| Gemini | Google | Ollama, OpenRouter |
+
+Each format has two halves, built only when something needs them:
+
+- **For apps:** translate their requests, and the replies back. Built for Gemini, in `internal/translate`.
+- **For providers:** translate requests to a provider that accepts nothing else, and its replies back. None is built. Google would need one before Claude Code could use Gemini.
+
+A translated request then goes through the same code as any other in Anthropic's format, so the same checks and limits apply. Earlier reasoning is left out of it, because only the model that wrote it can check its signature.
 
 ### Room for a classifier
 
@@ -82,6 +99,9 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 ## Rules that must hold
 
 - Forward requests to Anthropic byte-for-byte, including unknown headers and fields. The only exceptions are `Accept-Encoding`, so that Orca can read token counts in the reply, and a `Referer` that has an Orca key in it. Pass `ping` events through.
+- Never translate a request if the model accepts the app's format. Translation loses details.
+- Refuse a request that can't be fully translated, instead of leaving out something that could change the answer. Only hints, such as a seed or safety settings, may be left out.
+- Never make a translated reply look whole if it was cut off.
 - Never edit earlier conversation history. Current Claude models can reject altered history.
 - Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.

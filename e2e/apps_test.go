@@ -161,6 +161,80 @@ func TestAntigravityCLI(t *testing.T) {
 	}
 }
 
+// The Antigravity CLI only speaks Gemini's format, so this shows that a tool call
+// and its result survive translation in both directions.
+func TestAntigravityCLIWithOpenRouter(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "agy")
+	home, project := t.TempDir(), t.TempDir()
+	note := filepath.Join(project, "note.txt")
+	if err := os.WriteFile(note, []byte("The secret word is plum."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(map[string]string{"Path": note})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := json.Marshal(string(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := `data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + string(partial) + `}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1,"cost":0.01}}
+
+data: {"type":"message_stop"}
+
+`
+	cloud := startFakeProvider(t)
+	cloud.reply = func(body string) string {
+		if strings.Contains(body, `"tool_result"`) {
+			return anthropicStream
+		}
+		return call
+	}
+	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	key := orca.createKey(t, "antigravity")
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const settings = `{"modelProvider":"gemini","customModelsConfig":{"customModels":{"fake":{"modelId":"fake","modelName":"gemini-api://fake/model","label":"Fake",
+		"apiProvider":"API_PROVIDER_GOOGLE_GEMINI","maxTokens":100000,"toolFormatterType":"TOOL_FORMATTER_TYPE_NONE","modelFeatures":{"supportsToolCalls":true}}}}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runApp(t, []string{
+		"HOME=" + home,
+		"GEMINI_API_KEY=" + key,
+		"GOOGLE_GEMINI_BASE_URL=" + orca.address,
+	}, "agy", "--no-server", "--dangerously-skip-permissions", "--add-dir", project, "--model", "fake", "-p", "Read "+note+" and reply OK.")
+	if err != nil {
+		t.Fatalf("Antigravity failed: %v\n%s", err, out)
+	}
+	if got, want := strings.TrimSpace(out), "OK"; got != want {
+		t.Errorf("Antigravity printed %q, want %q", got, want)
+	}
+	found := false
+	for _, req := range cloud.received() {
+		found = found || strings.Contains(req.body, `"tool_result"`) && strings.Contains(req.body, "The secret word is plum.")
+	}
+	if !found {
+		t.Error("OpenRouter received no tool result with the file's text")
+	}
+	if got := cloud.orcaKeyHeaders(); len(got) > 0 {
+		t.Errorf("OpenRouter received Orca keys in headers %q, want none", got)
+	}
+}
+
 // openClawEnv writes settings that connect OpenClaw to Orca, and returns the
 // environment to run it in. It turns tools off, as docs/apps.md recommends for
 // local models.

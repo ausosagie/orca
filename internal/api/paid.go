@@ -25,13 +25,13 @@ import (
 var openRouterHeaders = []string{"Accept", "Anthropic-Version", "Content-Type", "User-Agent"}
 
 // sendToOpenRouter sends a request to a model that the user has allowed. Orca
-// pays for it. requested is the model that the app asked for.
-func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model, requested string) {
-	if !app.AllowCloud {
-		s.refuseCloud(w, r, app, model)
+// pays for it.
+func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, req appRequest, model string) {
+	if !req.app.AllowCloud {
+		s.refuseCloud(w, r, req.app, model)
 		return
 	}
-	if app.Name == "" {
+	if req.app.Name == "" {
 		writeError(w, r, http.StatusForbidden, "OpenRouter models need an Orca key, create one with: orca keys create <app name>")
 		return
 	}
@@ -42,7 +42,7 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 	if !s.checkCanPay(w, r) {
 		return
 	}
-	size, err := checkPaidRequest(body)
+	size, err := checkPaidRequest(req.body)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -56,8 +56,17 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 		writeError(w, r, http.StatusBadGateway, "could not check the price: "+err.Error())
 		return
 	}
+	body, limit := req.body, defaultOutput(rates, estimatedTokens(req.body))
 	if size.output == 0 {
-		size.output = defaultOutput(rates, estimatedTokens(body))
+		size.output = limit
+	}
+	if req.translated && size.output > limit {
+		size.output = limit
+		body, err = withOutputLimit(body, limit)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	body, err = withPriceLimit(body, rates, size.output)
 	if err != nil {
@@ -77,8 +86,8 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 	// The output limit covers reasoning with most providers, but not with all.
 	outputTokens := size.output + size.reasoning
 	s.sendPaid(w, r, proxy, paidRequest{
-		app:       app.Name,
-		requested: requested,
+		app:       req.app.Name,
+		requested: req.requested,
 		provider:  "openrouter",
 		model:     model,
 		highest:   rates.Highest(size.input, outputTokens),

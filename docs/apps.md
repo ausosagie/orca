@@ -95,7 +95,7 @@ openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
 An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
 
 - **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead, unless the app asked for [`orca/auto`](#letting-orca-choose).
-- **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write. Requests in Gemini's format must set `maxOutputTokens`.
+- **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write. Requests for Gemini models must set `maxOutputTokens`.
 - **If a reply is cut off, the full amount set aside counts as spent**, because the real cost is unknown. This includes replies that you cancel.
 - **Requests are limited to text, images and tools that run in the app.** Orca refuses options that could add to the cost, such as web search, documents, backup models and faster processing.
 - **Limits don't cover an app's own credential**, such as your Claude sign-in.
@@ -163,7 +163,41 @@ The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app 
 - **Allow for about $0.60 for each running request** with Gemini 4 Hydrogen, or $1.20 with Neon. `agy` asks for up to 65,536 output tokens, so Orca sets that much aside until the reply ends. A long conversation adds up to $0.19 for each 100 KB with Hydrogen, or $0.38 with Neon. Real costs are usually far lower, but a reply that you cancel counts in full.
 - **These models work:** Gemini 4 Carbon, Neon and Hydrogen, Gemini Helium, and Gemini 3.8 and 3.6 Flash.
 - **Web search and documents such as PDFs don't work.** Orca refuses them because they could add to the cost.
-- **Only Gemini models are available in this format**, not `orca/batch`, `orca/auto` or OpenRouter models.
+
+### Other models in the Antigravity CLI
+
+`agy` can also use `orca/batch`, `orca/auto` and the OpenRouter models that you allowed. Orca translates between their API format and Gemini's. This needs no Gemini key from Google, only steps 2 and 4 above.
+
+`agy` must know each model's name. Add the ones that you want to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "modelProvider": "gemini",
+  "customModelsConfig": {
+    "customModels": {
+      "orca-auto": {
+        "modelId": "orca-auto",
+        "modelName": "gemini-api://orca/auto",
+        "label": "Orca auto",
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "maxTokens": 100000,
+        "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+        "modelFeatures": { "supportsToolCalls": true, "supportsThinking": true }
+      }
+    }
+  }
+}
+```
+
+For another model, copy the `orca-auto` part, change its three names, and put the model after `gemini-api://`, such as `gemini-api://nvidia/nemotron-3.5-super-vl:free`. Then start `agy` as in step 4, with `--model orca-auto`.
+
+- **`maxTokens` is the model's context size.** `agy` uses it to decide when to shorten a conversation, so set it to what the smallest model you use can hold.
+- **`agy` starts with a prompt of about 10,000 tokens and 15 tools.** That is slow on most local models. See the [measurements](findings.md#antigravity-cli-with-other-models).
+- **One task takes several requests**, which matters for free models with a daily limit.
+- **Start a new conversation when you change between a Gemini model and another one.** Google can refuse a conversation that another model took part in.
+- **Orca refuses what it can't translate**, such as PDFs and web search, instead of leaving it out.
+- **Ollama ignores two settings:** a required reply format, and a rule that the model must or must not use a tool. A local model can still follow the prompt.
+- **Claude models aren't available in `agy`.**
 
 ## Antigravity SDK
 

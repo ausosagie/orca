@@ -100,6 +100,19 @@ Added during Phase 1, on 2026-12-21, with free models only. Every request went t
 - **Both formats report the cost**, including at the end of a stream. That is how Orca corrects its spending.
 - **Not tested with a paid model:** whether the reported cost matches the bill, and whether OpenRouter respects the highest price that Orca sends.
 
+## Antigravity CLI with other models
+
+Added during Phase 1, on 2026-12-22, with `agy` 1.6.2. Orca translated between Gemini's format and Anthropic's. The task was to read a small file and write another one, and both models did it correctly. One try each.
+
+| Model | Whole task | Requests | Prompt tokens | Cached |
+|---|---|---|---|---|
+| Gemma 4 26B on this Mac | 77 s | 6 | 70.8K | 58.8K |
+| `nvidia/nemotron-3.5-super-vl:free` | 9 s | 3 | 40.1K | 26.0K |
+
+- **The first prompt is the slow part locally.** It took Gemma 44 s, and later requests took 3 to 15 s, because most of the prompt was cached.
+- **`agy` accepts other model names** in `customModelsConfig`, including ones with `/` and `:` in them.
+- **`agy` sends a tool's result as if the model had said it**, with `role: "model"`. Anthropic's format needs it in a user message.
+
 ## What this means for Phase 1
 
 - **Route by request class first.** `auxiliary` requests are the first candidates for local models.

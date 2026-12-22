@@ -173,7 +173,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST /v1/messages", s.identified(s.serveMessages))
 	s.mux.HandleFunc("POST "+countTokensPath, s.identified(s.serveCountTokens))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
-	s.mux.HandleFunc("POST /v1beta/models/{call}", s.identified(s.serveGemini))
+	s.mux.HandleFunc("POST /v1beta/models/{call...}", s.identified(s.serveGemini))
 	s.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, HealthReply) // fails only if nobody is waiting for it
 	})
@@ -240,6 +240,16 @@ func (s *Server) identified(next func(http.ResponseWriter, *http.Request, keys.A
 	}
 }
 
+// appRequest is a request from an app that Orca may change before sending it on.
+type appRequest struct {
+	app       keys.App
+	body      []byte
+	requested string // the model that the app asked for
+	// translated says that the app uses another API format. Its output limit is
+	// then meant for another model, so Orca can lower it.
+	translated bool
+}
+
 // serveMessages handles requests in Anthropic's format.
 func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.App) {
 	body, model, err := readRequest(r)
@@ -249,9 +259,9 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, app, body, model)
+		s.sendToOllama(w, r, appRequest{app: app, body: body, requested: model})
 	case model == router.AutoModel:
-		s.serveAuto(w, r, app, body)
+		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
 	case isClaudeModel(model):
 		if !app.AllowCloud {
 			s.refuseCloud(w, r, app, model)
@@ -265,7 +275,7 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 		}
 		s.sendToAnthropic(w, r, app, body, model)
 	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, app, body, model, model)
+		s.sendToOpenRouter(w, r, appRequest{app: app, body: body, requested: model}, model)
 	default:
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, s.availableModels("Claude models", router.AutoModel, router.BatchModel)))
 	}
@@ -299,11 +309,11 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, app, body, model)
+		s.sendToOllama(w, r, appRequest{app: app, body: body, requested: model})
 	case model == router.AutoModel:
-		s.serveAuto(w, r, app, body)
+		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
 	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, app, body, model, model)
+		s.sendToOpenRouter(w, r, appRequest{app: app, body: body, requested: model}, model)
 	default:
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, s.availableModels(router.AutoModel, router.BatchModel)))
 	}
@@ -387,8 +397,7 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 
 // sendToOllama sends a request to the batch model, after checking that the
 // whole prompt fits. Ollama would otherwise cut it short without saying so.
-// requested is the model that the app asked for.
-func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, requested string) {
+func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, req appRequest) {
 	s.localRequests.Add(1)
 	defer s.localRequests.Add(-1)
 	// Measuring unloads the model, so wait for it to end. It can't start again
@@ -405,21 +414,28 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 		writeError(w, r, http.StatusBadGateway, "local model unavailable: "+err.Error())
 		return
 	}
-	if err := checkLocalRequest(body); err != nil {
+	if err := checkLocalRequest(req.body); err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	promptTokens := estimatedTokens(body)
+	promptTokens := estimatedTokens(req.body)
 	maxTokens := router.LocalModel{ContextTokens: contextTokens}.MaxPromptTokens()
 	if promptTokens > maxTokens {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("prompt is too long: about %d tokens > %d maximum", promptTokens, maxTokens))
 		return
 	}
 
-	body, err = withModel(body, s.batchModel)
+	body, err := withModel(req.body, s.batchModel)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.translated {
+		body, err = withOutputLimit(body, contextTokens-promptTokens)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	// Without thinking, some models leave stray markers in their reply after using
 	// a tool, as in "thought\n<channel|>Done".
@@ -431,9 +447,9 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 		}
 	}
 	setBody(r, body)
-	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
+	s.logger.Info("Routing request", "app", req.app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
 	r.Header.Del("Accept-Encoding") // so that Orca can read the reply
-	s.forward(w, r, s.local, usage.Record{App: app.Name, Requested: requested, Model: s.batchModel, Provider: "ollama"})
+	s.forward(w, r, s.local, usage.Record{App: req.app.Name, Requested: req.requested, Model: s.batchModel, Provider: "ollama"})
 }
 
 // newProxy returns a proxy that forwards requests to target, leaving out the
@@ -536,6 +552,21 @@ func setBody(r *http.Request, body []byte) {
 // Every other field keeps its value.
 func withModel(body []byte, model string) ([]byte, error) {
 	return withFields(body, map[string]any{"model": model})
+}
+
+// withOutputLimit returns a copy of a request in Anthropic's format whose output
+// limit is at most limit.
+func withOutputLimit(body []byte, limit int) ([]byte, error) {
+	var request struct {
+		MaxTokens *int `json:"max_tokens"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	if request.MaxTokens != nil && *request.MaxTokens <= limit {
+		return body, nil
+	}
+	return withFields(body, map[string]any{"max_tokens": limit})
 }
 
 // withoutThinking returns a copy of a JSON request body, in either API format,

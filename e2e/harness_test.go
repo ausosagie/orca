@@ -208,6 +208,8 @@ type received struct {
 type fakeProvider struct {
 	url  string
 	hold chan struct{} // if set, replies wait until it is closed
+	// reply chooses the reply to a request, if it is set.
+	reply func(body string) string
 
 	mu       sync.Mutex
 	requests []received
@@ -250,6 +252,10 @@ func (p *fakeProvider) answer(stream string) http.HandlerFunc {
 			<-p.hold
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if p.reply != nil {
+			io.WriteString(w, p.reply(string(body)))
+			return
+		}
 		io.WriteString(w, stream)
 	}
 }

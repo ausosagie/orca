@@ -373,3 +373,34 @@ func TestLocalModelWithKeyInAddress(t *testing.T) {
 		t.Error("orca's log has the key in it")
 	}
 }
+
+// An app that only speaks Gemini's format can use models that don't.
+func TestTranslation(t *testing.T) {
+	t.Parallel()
+	cloud, local := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+local.url, "-batch_model=fake:latest")
+	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
+
+	const body = `{"contents":[{"parts":[{"text":"Reply OK"}]}],"generationConfig":{"maxOutputTokens":65536}}`
+	for _, test := range []struct {
+		name, model, key     string
+		wantStatus           int
+		wantCloud, wantLocal int // requests received so far
+	}{
+		{name: "openrouter", model: "fake/model", key: open, wantStatus: http.StatusOK, wantCloud: 1},
+		{name: "local", model: "orca/batch", key: private, wantStatus: http.StatusOK, wantCloud: 1, wantLocal: 1},
+		{name: "local_only", model: "fake/model", key: private, wantStatus: http.StatusForbidden, wantCloud: 1, wantLocal: 1},
+	} {
+		status, reply := post(t, orca.address+"/v1beta/models/"+test.model+":streamGenerateContent?alt=sse", map[string]string{"X-Goog-Api-Key": test.key}, body)
+		if status != test.wantStatus {
+			t.Errorf("%s: status = %d, want %d: %s", test.name, status, test.wantStatus, reply)
+		}
+		if status == http.StatusOK && (!strings.Contains(reply, `"text":"OK"`) || !strings.Contains(reply, `"finishReason":"STOP"`)) {
+			t.Errorf("%s: reply = %s, want OK in Gemini's format", test.name, reply)
+		}
+		if gotCloud, gotLocal := len(cloud.received()), len(local.received()); gotCloud != test.wantCloud || gotLocal != test.wantLocal {
+			t.Errorf("%s: OpenRouter received %d requests and Ollama %d so far, want %d and %d", test.name, gotCloud, gotLocal, test.wantCloud, test.wantLocal)
+		}
+	}
+}

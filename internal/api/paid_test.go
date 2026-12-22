@@ -359,6 +359,8 @@ func TestRefusedPaidRequests(t *testing.T) {
 		{name: "claude_without_max_tokens", path: "/v1/messages", body: `{"model":"claude-opus-5-5","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "max_tokens"},
 		{name: "claude_with_web_search", path: "/v1/messages", body: `{"model":"claude-opus-5-5","max_tokens":10,"messages":[],"tools":[{"type":"web_search_20250305"}]}`, wantStatus: http.StatusBadRequest, wantMessage: "web_search"},
 		{name: "over_app_limit", body: `{"model":"maker/model","max_tokens":3000,"messages":[]}`, wantStatus: http.StatusPaymentRequired, wantMessage: `$4.00 is left of app \"open\"'s monthly limit`},
+		// The app chose this limit for this model, so Orca doesn't lower it.
+		{name: "own_output_limit", body: `{"model":"maker/model","max_completion_tokens":50000,"messages":[]}`, wantStatus: http.StatusPaymentRequired, wantMessage: "could cost up to $52"},
 		{name: "own_price_limit", body: `{"model":"maker/model","messages":[],"provider":{"max_price":{"prompt":9999}}}`, wantStatus: http.StatusBadRequest, wantMessage: "max_price"},
 	}
 	for _, test := range tests {
