@@ -55,6 +55,18 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 
 **Predicted wait** = queue + model load + (prompt tokens − cached tokens) ÷ reading speed at that prompt size. A short benchmark gives the starting values, and real requests keep them current.
 
+### Room for a classifier
+
+Routing starts with fixed rules based on the app, request size, tools and Claude Code's labels. A classifier may later help with step 2, by judging whether a request is easy enough for a cheaper model. It could be a small local model, or a hosted one such as [Jev](https://typesafe.ai). Not built yet.
+
+- **It only advises.** It returns a role and how confident it is. The filters in step 3 still apply, so it can't get around privacy, budgets or context size.
+- **It is optional.** If it is off, slow, unsure or failing, the rules decide.
+- **A hosted one is off by default**, because it sees part of each prompt. It is never used for local-only apps, and its cost counts towards the spending limits.
+- **It decides once for each task**, not for each request. After a switch, the new model must read the whole conversation again, which can cost more than it saves.
+- **It starts by watching.** Orca records what it would have picked, without acting on it. It is turned on only if those choices are good and would save money.
+
+RouteLLM was considered too. Its last change was in August 2024, its recommended router needs OpenAI for embeddings, and it would add a Python service.
+
 ## Tools
 
 | Kind | Who runs it | What Orca does |
@@ -89,4 +101,4 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 | 2 | Multiple devices over gRPC |
 | 3 | Warm handoffs (the local model reads the conversation in the background before taking over), more strategies and runtimes |
 | 4 | Web UI, network discovery, installers, Ollama's own API |
-| Later | Device tools over MCP, Tailscale access, OpenAI Responses API, AI classifier, job splitting |
+| Later | Device tools over MCP, Tailscale access, OpenAI Responses API, [AI classifier](#room-for-a-classifier), job splitting |
