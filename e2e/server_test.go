@@ -2,6 +2,9 @@ package e2e
 
 import (
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -244,5 +247,55 @@ func TestSpendingLimit(t *testing.T) {
 		if strings.Contains(orca.log.String(), secret) {
 			t.Errorf("orca's log contains %q, want no keys in it", secret)
 		}
+	}
+}
+
+func TestStatus(t *testing.T) {
+	t.Parallel()
+	cloud, local := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrcaWithSettings(t, "monthly_limit: 5", nil,
+		"-anthropic_url="+cloud.url, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	key := orca.createKey(t, "tester")
+	post(t, orca.address+"/v1/chat/completions", bearer(key), batchRequest)
+	post(t, orca.address+"/v1/messages", map[string]string{"X-Orca-Key": key, "X-Api-Key": "provider-key"}, claudeRequest)
+
+	port := orca.address[strings.LastIndex(orca.address, ":")+1:]
+	status := func() string {
+		cmd := exec.CommandContext(t.Context(), orcaPath, "status", "-config_dir="+orca.configDir, "-port="+port)
+		cmd.Env = []string{"HOME=" + t.TempDir()}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("orca status: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	// Orca adds each record just after the app has its reply.
+	want := []string{"Orca is running on port " + port, "$5.00", "tester", "fake:latest", "claude-opus-5-5", "1 of 2 requests (50%)"}
+	var got string
+	for start := time.Now(); time.Since(start) < 5*time.Second; time.Sleep(50 * time.Millisecond) {
+		if got = status(); strings.Contains(got, want[len(want)-1]) {
+			break
+		}
+	}
+	for _, text := range want {
+		if !strings.Contains(got, text) {
+			t.Errorf("orca status has no %q:\n%s", text, got)
+		}
+	}
+}
+
+func TestStatusForgetsRemovedLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const old = `{"unit":"billionths of a US dollar","limits":{"total":5000000000,"per_app":5000000000},"months":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "spending.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startOrca(t, nil, "-config_dir="+dir) // without a limit
+	cmd := exec.CommandContext(t.Context(), orcaPath, "status", "-config_dir="+dir, "-port=1")
+	cmd.Env = []string{"HOME=" + t.TempDir()}
+	out, err := cmd.CombinedOutput()
+	if want := "no spending limit"; err != nil || !strings.Contains(string(out), want) {
+		t.Errorf("orca status = %v, want it to contain %q:\n%s", err, want, out)
 	}
 }

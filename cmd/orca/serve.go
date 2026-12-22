@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,13 +20,14 @@ import (
 	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
 	"github.com/ausosagie/orca/internal/spending"
+	"github.com/ausosagie/orca/internal/usage"
 )
 
 // serve runs the Orca server until it fails or the user stops it.
 func serve(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
 	configDir := configDirFlag(flags)
-	port := flags.Int("port", 4141, "local port to listen on")
+	port := flags.Int("port", defaultPort, "local port to listen on")
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
 	batchModel := flags.String("batch_model", "llama3.1:latest", "Ollama model that serves orca/batch")
@@ -51,7 +51,7 @@ func serve(args []string) error {
 	if err := checkConfigDir(*configDir); err != nil {
 		return err
 	}
-	if err := config.Apply(flags, filepath.Join(*configDir, "orca.yaml")); err != nil {
+	if err := config.Apply(flags, settingsPath(*configDir)); err != nil {
 		return err
 	}
 
@@ -118,6 +118,12 @@ func serve(args []string) error {
 		defer ledger.Close()
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if ledger == nil {
+		// Only "orca status" needs this, so Orca can run without it.
+		if err := spending.ForgetLimits(*configDir); err != nil {
+			logger.Warn("orca status may show an old spending limit", "error", err)
+		}
+	}
 	handler := api.New(api.Options{
 		AnthropicURL:       anthropicAddress,
 		OllamaURL:          ollamaAddress,
@@ -129,6 +135,7 @@ func serve(args []string) error {
 		OpenRouterURL:      openRouterAddress,
 		OpenRouterKey:      openRouterKey,
 		Ledger:             ledger,
+		Usage:              usage.NewLog(usageDir(*configDir)),
 		Logger:             logger,
 		ForwardClaudeLogin: *forwardLogin,
 		FastModel:          *fastModel,

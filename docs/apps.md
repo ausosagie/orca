@@ -35,6 +35,22 @@ batch_thinking: false
 - **`batch_thinking: false`** makes a model that thinks first answer sooner. It applies only to `orca/batch` requests that don't use tools, because Gemma 4 can add stray text to its replies when it uses tools without thinking. Some models always think.
 - **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). Set it only if there is enough memory for both models.
 
+## What Orca did
+
+```sh
+orca status
+orca status -month 2026-11
+```
+
+This shows whether Orca is running, what its own API keys spent, and where each app's requests went. **Failed** requests got an error or no reply at all. **Cached** tokens are the part of the prompt that the model had read before.
+
+- **Records have no text from prompts or replies.** Each has the time, app, models, token counts, cost, duration and result.
+- **Only requests that Orca sent to a model count**, not ones that it refused.
+- **Token counts come from the model's provider.** Some apps don't ask for them when a reply is streamed in OpenAI's format, and they are unknown if a reply is cut off.
+- **Costs cover only what Orca paid**, not requests on an app's own credential.
+- **Limits are the ones that Orca last started with.** A limit of $0.00 means that it has none now, so it can't spend anything.
+- **To clear a month, delete its file** in the `usage` directory next to `orca.yaml`, such as `2026-12.jsonl`. That doesn't change what counts towards the spending limits.
+
 ## Paid models and spending limits
 
 Orca can pay for Claude models with an Anthropic key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. Both are off until you set a monthly limit. Put the keys in Orca's environment:

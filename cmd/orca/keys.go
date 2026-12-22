@@ -116,8 +116,12 @@ func defaultConfigDir() string {
 	return filepath.Join(base, "orca")
 }
 
+func settingsPath(configDir string) string { return filepath.Join(configDir, "orca.yaml") }
+
+func usageDir(configDir string) string { return filepath.Join(configDir, "usage") }
+
 func configDirFlag(flags *flag.FlagSet) *string {
-	return flags.String("config_dir", defaultConfigDir(), "directory with orca.yaml and the app keys")
+	return flags.String("config_dir", defaultConfigDir(), "directory with orca.yaml, the app keys and usage records")
 }
 
 // checkConfigDir returns an error if dir is unknown, or if the user chose it and

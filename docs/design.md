@@ -38,7 +38,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
   - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
 - **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
 - **No format translation in v1.** Anthropic-format requests go to Ollama, Anthropic or OpenRouter. OpenAI-format requests go to Ollama or OpenRouter.
-- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and SQLite for nodes, usage and routing decisions. The last isn't built yet.
+- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and `usage/` for one line about each request, in a file for each month. SQLite may replace the last one when there are several devices.
 
 ## How a request is routed
 
@@ -65,7 +65,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 
 ## Rules that must hold
 
-- Forward requests to Anthropic byte-for-byte, including unknown headers and fields. Pass `ping` events through.
+- Forward requests to Anthropic byte-for-byte, including unknown headers and fields. The only exception is `Accept-Encoding`, so that Orca can read token counts in the reply. Pass `ping` events through.
 - Never edit earlier conversation history. Current Claude models can reject altered history.
 - Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
@@ -73,6 +73,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 - Never send a local-only app's request to the cloud, even when every node is down.
 - Refuse a model name Orca doesn't recognize. A mistyped local model must not send a private prompt to the cloud.
 - Refuse requests when a check can't be completed, such as when the app key file is damaged. A lost setting must mean less access, not more.
+- Never store or log text from prompts and replies.
 - Never store or log credentials. Orca keeps only hashes of its own app keys.
 - Never pass an Orca key to a provider, or one provider's credential to another.
 - Use Orca's own provider keys only for apps that have an Orca key.

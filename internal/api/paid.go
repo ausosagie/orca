@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/spending"
+	"github.com/ausosagie/orca/internal/usage"
 )
 
 // openRouterHeaders are the request headers that OpenRouter needs. Others could
@@ -211,38 +213,36 @@ func (s *Server) sendPaid(w http.ResponseWriter, r *http.Request, proxy *httputi
 		return
 	}
 
+	rec := usage.Record{Time: time.Now(), App: req.app, Requested: req.model, Model: req.model, Provider: req.provider}
+	cost := reservation.Amount()
 	var connected atomic.Bool // set by the transport, maybe from another goroutine
 	m := &meter{bill: req.bill}
 	m.done = sync.OnceFunc(func() {
 		if m.status == 0 && !connected.Load() {
-			s.settle(reservation, req, 0, true) // the request was never sent
+			cost = s.settle(reservation, req, 0, true) // the request was never sent
 			return
 		}
 		dollars, known := m.cost()
-		s.settle(reservation, req, dollars, known)
+		cost = s.settle(reservation, req, dollars, known)
 	})
 	// The proxy panics if the app disconnects, so this can't just come last.
-	defer m.done()
-	modifyResponse := proxy.ModifyResponse
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		if err := modifyResponse(resp); err != nil {
-			return err
-		}
-		m.watch(resp)
-		return nil
-	}
+	defer func() {
+		m.done()
+		s.record(rec, m, &cost)
+	}()
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
 	s.logger.Info("Routing request", "app", req.app, "path", r.URL.Path, "to", req.provider, "model", req.model, "highest_cost", reservation.Amount())
-	proxy.ServeHTTP(w, r)
+	m.attach(proxy).ServeHTTP(w, r)
 }
 
-// settle records what a request cost. If that isn't known, such as when the app
-// disconnects halfway, the highest possible cost stays recorded.
-func (s *Server) settle(reservation *spending.Reservation, req paidRequest, dollars float64, known bool) {
+// settle records what a request cost, and returns the amount that counts. If the
+// cost isn't known, such as when the app disconnects halfway, the highest
+// possible cost stays recorded.
+func (s *Server) settle(reservation *spending.Reservation, req paidRequest, dollars float64, known bool) spending.Amount {
 	if !known {
 		s.logger.Warn("Cost is unknown, so the highest possible cost counts", "app", req.app, "model", req.model, "cost", reservation.Amount())
-		return
+		return reservation.Amount()
 	}
 	cost := spending.Dollars(dollars)
 	if cost > reservation.Amount() {
@@ -250,9 +250,10 @@ func (s *Server) settle(reservation *spending.Reservation, req paidRequest, doll
 	}
 	if err := reservation.Settle(cost); err != nil {
 		s.logger.Error("Recording spending, so the highest possible cost counts", "app", req.app, "model", req.model, "error", err)
-		return
+		return reservation.Amount()
 	}
 	s.logger.Info("Request paid", "app", req.app, "model", req.model, "cost", cost)
+	return cost
 }
 
 // availableModels lists the models an app can ask for in a message to its user.

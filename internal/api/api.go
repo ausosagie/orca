@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/spending"
+	"github.com/ausosagie/orca/internal/usage"
 )
 
 const (
@@ -36,6 +38,13 @@ const (
 	keyHeader = "X-Orca-Key"
 
 	countTokensPath = "/v1/messages/count_tokens"
+)
+
+// HealthPath answers any program on this device with HealthReply, which shows
+// that Orca is running.
+const (
+	HealthPath  = "/orca/health"
+	HealthReply = "Orca is running\n"
 )
 
 // Options configures a Server. AnthropicURL, OllamaURL, BatchModel, Keys and
@@ -66,6 +75,9 @@ type Options struct {
 	// spend anything.
 	Ledger *spending.Ledger
 
+	// Usage keeps a record of requests. If it is nil, there is none.
+	Usage *usage.Log
+
 	// ForwardClaudeLogin allows requests signed in with a Claude account, and
 	// not an API key, to be passed on to Anthropic. The sign-in is never stored
 	// or logged.
@@ -92,6 +104,7 @@ type Server struct {
 	anthropicKey string
 	forwardLogin bool
 	logger       *slog.Logger
+	usage        *usage.Log // nil if nothing is recorded
 
 	openRouterModels []string
 	openRouterURL    *url.URL
@@ -115,6 +128,7 @@ func New(opts Options) *Server {
 		anthropicKey: opts.AnthropicKey,
 		forwardLogin: opts.ForwardClaudeLogin,
 		logger:       opts.Logger,
+		usage:        opts.Usage,
 
 		openRouterModels: opts.OpenRouterModels,
 		openRouterURL:    opts.OpenRouterURL,
@@ -140,6 +154,9 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST /v1/messages", s.identified(s.serveMessages))
 	s.mux.HandleFunc("POST "+countTokensPath, s.identified(s.serveCountTokens))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
+	s.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, HealthReply) // fails only if nobody is waiting for it
+	})
 	return s
 }
 
@@ -196,7 +213,7 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 			s.refuseCloud(w, r, app, model)
 			return
 		}
-		if s.answerFast(w, r, body, model) {
+		if s.answerFast(w, r, app, body, model) {
 			return
 		}
 		if r.Context().Err() != nil {
@@ -248,7 +265,7 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 
 // answerFast answers a small side request with the local model. It reports
 // false, without replying, if Claude should answer instead.
-func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, body []byte, model string) bool {
+func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model string) bool {
 	if s.fast == nil {
 		return false
 	}
@@ -272,6 +289,7 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, body []byte,
 		return false
 	}
 	s.logger.Info("Request answered", "role", router.RoleFast, "by", "ollama", "model", s.fast.name, "took", elapsed)
+	defer s.record(usage.Record{Time: start, App: app.Name, Requested: model, Model: s.fast.name, Provider: "ollama"}, meterReply(reply), nil)
 	w.Header().Set("Content-Type", reply.contentType)
 	w.Header().Set(destinationHeader, "ollama/"+s.fast.name)
 	if _, err := w.Write(reply.body); err != nil {
@@ -311,7 +329,14 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 		r.Header.Set("X-Api-Key", s.anthropicKey)
 	}
 	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "anthropic", "class", r.Header.Get(classHeader))
-	s.anthropic.ServeHTTP(w, r)
+	if r.URL.Path == countTokensPath {
+		s.anthropic.ServeHTTP(w, r) // nothing to record, no model answers it
+		return
+	}
+	// Without this header, Go asks for compression that it can remove again, so
+	// that Orca can read how many tokens the reply took.
+	r.Header.Del("Accept-Encoding")
+	s.forward(w, r, s.anthropic, usage.Record{App: app.Name, Requested: model, Model: model, Provider: "anthropic"})
 }
 
 // sendToOllama sends a request to the batch model, after checking that the
@@ -356,7 +381,8 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.A
 	}
 	setBody(r, body)
 	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
-	s.local.ServeHTTP(w, r)
+	r.Header.Del("Accept-Encoding") // so that Orca can read the reply
+	s.forward(w, r, s.local, usage.Record{App: app.Name, Requested: router.BatchModel, Model: s.batchModel, Provider: "ollama"})
 }
 
 // newProxy returns a proxy that forwards requests to target, leaving out the
@@ -489,8 +515,12 @@ func withFields(body []byte, values map[string]any) ([]byte, error) {
 // to the cloud. Colons and slashes appear only in the names of Ollama models,
 // such as "claude-style:8b".
 func isClaudeModel(model string) bool {
-	return strings.HasPrefix(model, "claude-") && !strings.ContainsAny(model, ":/")
+	return claudeModel.MatchString(model)
 }
+
+// claudeModel leaves no room for other text, because model names are logged and
+// recorded. Square brackets are for variants such as "[1m]".
+var claudeModel = regexp.MustCompile(`^claude-[a-zA-Z0-9._\[\]-]{1,100}$`)
 
 // usesClaudeLogin reports whether a request is signed in with a Claude account.
 // Those requests carry an OAuth beta value, and a token that starts differently

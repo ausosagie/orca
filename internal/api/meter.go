@@ -8,15 +8,17 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/http/httputil"
 
 	"github.com/ausosagie/orca/internal/prices"
+	"github.com/ausosagie/orca/internal/usage"
 )
 
 // bill works out what a request cost from what the provider reports about it.
 type bill interface {
 	// add takes in a usage report. A streamed reply can have several, and later
 	// ones update earlier ones.
-	add(usage json.RawMessage) error
+	add(report json.RawMessage) error
 	// cost returns the cost in US dollars, and whether it is known.
 	cost() (dollars float64, known bool)
 }
@@ -28,15 +30,15 @@ type claudeBill struct {
 	known bool // whether the latest report has the output
 }
 
-func (b *claudeBill) add(usage json.RawMessage) error {
-	var report struct {
+func (b *claudeBill) add(report json.RawMessage) error {
+	var output struct {
 		OutputTokens *int `json:"output_tokens"`
 	}
-	if err := json.Unmarshal(usage, &report); err != nil {
+	if err := json.Unmarshal(report, &output); err != nil {
 		return err
 	}
-	b.known = report.OutputTokens != nil
-	return json.Unmarshal(usage, &b.usage) // keeps the fields that usage leaves out
+	b.known = output.OutputTokens != nil
+	return json.Unmarshal(report, &b.usage) // keeps the fields that report leaves out
 }
 
 func (b *claudeBill) cost() (float64, bool) {
@@ -54,8 +56,8 @@ type openRouterBill struct {
 	}
 }
 
-func (b *openRouterBill) add(usage json.RawMessage) error {
-	return json.Unmarshal(usage, &b.usage)
+func (b *openRouterBill) add(report json.RawMessage) error {
+	return json.Unmarshal(report, &b.usage)
 }
 
 func (b *openRouterBill) cost() (float64, bool) {
@@ -73,8 +75,9 @@ func (b *openRouterBill) cost() (float64, bool) {
 	return dollars, dollars >= 0 && !math.IsInf(dollars, 0)
 }
 
-// meter reads a provider's reply on its way to the app, to find out what the
-// request cost. Set the first two fields before use.
+// meter reads a provider's reply on its way to the app, to find out how many
+// tokens the request used and what it cost. Set done before use, and bill if
+// Orca pays.
 type meter struct {
 	bill bill
 	// done is called when the reply has ended, but before the app gets the last
@@ -87,9 +90,30 @@ type meter struct {
 	stream   bool
 	left     int64  // bytes of the reply still to come, or negative if unknown
 	unread   []byte // the unfinished line of a stream, or a whole reply
-	finished bool   // whether the end of a stream was seen
+	finished bool   // whether the end of a stream was seen, or a whole reply was read
 	reported bool   // whether the final usage was reported
-	err      error  // the first problem that makes the cost unclear
+	tooLong  bool   // whether unread passed maxUnread, so m stopped reading
+	err      error  // the first problem that makes the usage unclear
+
+	report    tokenReport
+	reportErr error // the first problem that makes only the tokens unclear
+}
+
+// maxUnread limits the memory that one reply can take up. Real replies are far
+// shorter.
+const maxUnread = 16 << 20
+
+// attach returns a copy of proxy whose replies m reads.
+func (m *meter) attach(proxy *httputil.ReverseProxy) *httputil.ReverseProxy {
+	metered := *proxy
+	metered.ModifyResponse = func(resp *http.Response) error {
+		if err := proxy.ModifyResponse(resp); err != nil {
+			return err
+		}
+		m.watch(resp)
+		return nil
+	}
+	return &metered
 }
 
 // watch makes m read resp as the app receives it.
@@ -105,7 +129,9 @@ func (m *meter) watch(resp *http.Response) {
 // Read implements io.Reader.
 func (m *meter) Read(p []byte) (int, error) {
 	n, err := m.body.Read(p)
-	m.unread = append(m.unread, p[:n]...)
+	if !m.tooLong {
+		m.unread = append(m.unread, p[:n]...)
+	}
 	if m.stream {
 		for {
 			line, rest, ok := bytes.Cut(m.unread, []byte("\n"))
@@ -115,6 +141,11 @@ func (m *meter) Read(p []byte) (int, error) {
 			m.readLine(line)
 			m.unread = rest
 		}
+	}
+	if len(m.unread) > maxUnread {
+		m.tooLong = true
+		m.unread = nil
+		m.fail(errors.New("the reply is too long to read"))
 	}
 	if m.left > 0 {
 		m.left -= int64(n)
@@ -163,12 +194,18 @@ func (m *meter) readObject(data []byte) {
 	}
 	// A stream in Anthropic's format starts with a message that reports the input,
 	// and gives the final usage in a later event.
-	for _, usage := range []json.RawMessage{object.Message.Usage, object.Usage} {
-		if isMissing(usage) {
+	for _, report := range []json.RawMessage{object.Message.Usage, object.Usage} {
+		if isMissing(report) {
 			continue
 		}
-		if err := m.bill.add(usage); err != nil {
-			m.fail(err)
+		if m.bill != nil {
+			if err := m.bill.add(report); err != nil {
+				m.fail(err)
+			}
+		}
+		// Like a bill, this keeps the fields that a later report leaves out.
+		if err := json.Unmarshal(report, &m.report); err != nil && m.reportErr == nil {
+			m.reportErr = err
 		}
 	}
 	m.reported = m.reported || !isMissing(object.Usage)
@@ -189,19 +226,33 @@ func (m *meter) cost() (dollars float64, known bool) {
 	if isFree(m.status) {
 		return 0, true
 	}
-	if m.status != http.StatusOK {
-		return 0, false
-	}
-	if !m.stream {
-		m.readObject(m.unread)
-		m.unread = nil
-	} else if !m.finished {
-		return 0, false
-	}
-	if m.err != nil || !m.reported {
+	if !m.complete() {
 		return 0, false
 	}
 	return m.bill.cost()
+}
+
+// tokens returns how many tokens the request used, and whether that is known.
+// Call it once the reply has been read.
+func (m *meter) tokens() (count usage.Tokens, known bool) {
+	if !m.complete() || m.reportErr != nil {
+		return usage.Tokens{}, false
+	}
+	count = m.report.total()
+	return count, count.Input >= 0 && count.Cached >= 0 && count.Output >= 0
+}
+
+// complete reports whether the whole reply arrived with its usage in it.
+func (m *meter) complete() bool {
+	if m.status != http.StatusOK {
+		return false
+	}
+	if !m.stream && !m.finished {
+		m.finished = true
+		m.readObject(m.unread) // fails if the reply was cut off
+		m.unread = nil
+	}
+	return m.finished && m.reported && m.err == nil
 }
 
 // isFree reports whether a request that fails with status costs nothing. For

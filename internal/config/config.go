@@ -20,24 +20,10 @@ import (
 // missing file changes nothing. The file can't set config_dir, because that flag
 // says where the file is.
 func Apply(flags *flag.FlagSet, path string) error {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	settings, err := Read(path)
 	if err != nil {
 		return err
 	}
-	var settings map[string]string
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&settings); err != nil && !errors.Is(err, io.EOF) { // EOF means an empty file
-		return fmt.Errorf("read settings from %s: %w", path, err)
-	}
-	// YAML files can have several parts. Only the first is used, so settings in
-	// another would be lost.
-	if err := decoder.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("%s has settings after a line with --- or ..., remove that line", path)
-	}
-
 	given := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	// Sorting makes the same mistake come up first each time.
@@ -54,4 +40,27 @@ func Apply(flags *flag.FlagSet, path string) error {
 		}
 	}
 	return nil
+}
+
+// Read returns the settings in the file at path by name, without checking them. A
+// missing file has no settings.
+func Read(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var settings map[string]string
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&settings); err != nil && !errors.Is(err, io.EOF) { // EOF means an empty file
+		return nil, fmt.Errorf("read settings from %s: %w", path, err)
+	}
+	// YAML files can have several parts. Only the first is used, so settings in
+	// another would be lost.
+	if err := decoder.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s has settings after a line with --- or ..., remove that line", path)
+	}
+	return settings, nil
 }

@@ -330,3 +330,90 @@ func TestSettleThatCannotBeSaved(t *testing.T) {
 		t.Error("Reserve(1) succeeded, want the full amount to stay spent")
 	}
 }
+
+func TestRead(t *testing.T) {
+	dir := t.TempDir()
+	if apps, limits, err := Read(dir, "2026-12"); len(apps) != 0 || limits != (Limits{}) || err != nil {
+		t.Errorf("Read without a file = %v, %v, %v, want nothing", apps, limits, err)
+	}
+
+	first := openLedger(t, dir, Limits{Total: 100, PerApp: 50})
+	first.now = func() time.Time { return time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC) }
+	mustReserve(t, first, "app", 30)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The new limits must be saved before anything else is spent.
+	want := Limits{Total: 200, PerApp: 70}
+	openLedger(t, dir, want)
+
+	apps, limits, err := Read(dir, "2026-12") // while the ledger is open
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(apps) != 1 || apps["app"] != 30 {
+		t.Errorf("Read spending = %v, want 30 for app", apps)
+	}
+	if limits != want {
+		t.Errorf("Read limits = %+v, want %+v", limits, want)
+	}
+	if apps, _, err := Read(dir, "2026-11"); len(apps) != 0 || err != nil {
+		t.Errorf("Read of another month = %v, %v, want nothing", apps, err)
+	}
+}
+
+// Files from before limits were saved have none.
+func TestFileWithoutLimits(t *testing.T) {
+	dir := t.TempDir()
+	const old = `{"unit":"billionths of a US dollar","months":{"2026-12":{"app":30}}}`
+	if err := os.WriteFile(filepath.Join(dir, "spending.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	openLedger(t, dir, Limits{Total: 100, PerApp: 50})
+	apps, limits, err := Read(dir, "2026-12")
+	if err != nil || apps["app"] != 30 || limits.Total != 100 {
+		t.Errorf("Read = %v, %+v, %v, want 30 for app and a total limit of 100", apps, limits, err)
+	}
+}
+
+func TestForgetLimits(t *testing.T) {
+	dir := t.TempDir()
+	if err := ForgetLimits(dir); err != nil {
+		t.Errorf("ForgetLimits without a file: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Errorf("ForgetLimits left files %v, error %v, want none", files, err)
+	}
+
+	l := openLedger(t, dir, Limits{Total: 100, PerApp: 50})
+	l.now = func() time.Time { return time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC) }
+	mustReserve(t, l, "app", 30)
+	if err := ForgetLimits(dir); err == nil {
+		t.Error("ForgetLimits succeeded while another Orca uses the limits")
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetLimits(dir); err != nil {
+		t.Fatalf("ForgetLimits: %v", err)
+	}
+	apps, limits, err := Read(dir, "2026-12")
+	if err != nil || apps["app"] != 30 || limits != (Limits{}) {
+		t.Errorf("Read = %v, %+v, %v, want 30 for app and no limits", apps, limits, err)
+	}
+}
+
+func TestUnsavedLimitsAreAnError(t *testing.T) {
+	dir := t.TempDir()
+	if err := openLedger(t, dir, Limits{Total: 100, PerApp: 50}).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) }) // or the directory can't be removed
+	if l, err := Open(dir, Limits{Total: 200, PerApp: 50}); err == nil {
+		l.Close()
+		t.Error("Open succeeded without saving the new limits")
+	}
+}

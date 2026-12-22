@@ -44,8 +44,8 @@ func (a Amount) String() string {
 
 // Limits is the most that may be spent in one calendar month, in UTC.
 type Limits struct {
-	Total  Amount // by all apps together
-	PerApp Amount // by each app
+	Total  Amount `json:"total"`   // by all apps together
+	PerApp Amount `json:"per_app"` // by each app
 }
 
 // LimitError means that a request could pass a limit, so it must not be sent.
@@ -70,6 +70,8 @@ const unit = "billionths of a US dollar"
 // record is the content of the file.
 type record struct {
 	Unit string `json:"unit"`
+	// Limits is only for people and Read. Orca enforces the ones it starts with.
+	Limits Limits `json:"limits"`
 	// Months has what each app spent, by month and then by app name. It includes
 	// the highest possible cost of requests that are still running.
 	Months map[string]map[string]Amount `json:"months"`
@@ -117,16 +119,22 @@ func (l *Ledger) load() error {
 	}
 	usedBefore := info.Size() > 0
 
-	l.months, err = read(l.path)
+	saved, err := read(l.path)
+	l.months = saved.Months
 	if errors.Is(err, fs.ErrNotExist) {
 		if usedBefore {
 			return fmt.Errorf("%s is missing, restore it, or delete %s as well to start again from zero", l.path, l.lock.Name())
 		}
 		l.months = make(map[string]map[string]Amount)
-		err = l.save()
+		err = nil
 	}
 	if err != nil {
 		return fmt.Errorf("read spending from %s: %w", l.path, err)
+	}
+	if saved.Months == nil || saved.Limits != l.limits {
+		if err := l.save(); err != nil {
+			return fmt.Errorf("save spending: %w", err)
+		}
 	}
 	if !usedBefore {
 		if _, err := l.lock.WriteString("Shows that spending.json exists.\n"); err != nil {
@@ -136,42 +144,71 @@ func (l *Ledger) load() error {
 	return nil
 }
 
+// ForgetLimits records that Orca now runs without limits, so it can't spend
+// anything. It does nothing if Orca never had a limit.
+func ForgetLimits(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "spending.json")); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	l, err := Open(dir, Limits{}) // saves the limits
+	if err != nil {
+		return err
+	}
+	return l.Close()
+}
+
 // Close lets another Ledger use the file.
 func (l *Ledger) Close() error {
 	return l.lock.Close()
 }
 
-// read returns the months in the file at path. A damaged file is an error,
+// Read returns what each app spent in a month in UTC, such as "2026-12", and the
+// limits that Orca last started with. It reads the file that a Ledger keeps in
+// dir, even while the Ledger is open. If Orca never had a limit, there is no file
+// and everything is zero.
+func Read(dir, month string) (apps map[string]Amount, limits Limits, err error) {
+	path := filepath.Join(dir, "spending.json")
+	r, err := read(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, Limits{}, nil
+	}
+	if err != nil {
+		return nil, Limits{}, fmt.Errorf("read spending from %s: %w", path, err)
+	}
+	return r.Months[month], r.Limits, nil
+}
+
+// read returns the content of the file at path. A damaged file is an error,
 // because starting again from zero would allow the full limit a second time.
-func read(path string) (map[string]map[string]Amount, error) {
+func read(path string) (record, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return record{}, err
 	}
 	var r record
 	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
+		return record{}, err
 	}
 	if r.Unit != unit {
-		return nil, fmt.Errorf("unit is %q, want %q", r.Unit, unit)
+		return record{}, fmt.Errorf("unit is %q, want %q", r.Unit, unit)
 	}
 	if r.Months == nil {
-		return nil, errors.New("it has no months")
+		return record{}, errors.New("it has no months")
 	}
 	for month, apps := range r.Months {
 		if _, err := time.Parse(monthFormat, month); err != nil {
-			return nil, fmt.Errorf("%q is not a month", month)
+			return record{}, fmt.Errorf("%q is not a month", month)
 		}
 		if apps == nil {
-			return nil, fmt.Errorf("%s has no apps", month)
+			return record{}, fmt.Errorf("%s has no apps", month)
 		}
 		for app, amount := range apps {
 			if amount < 0 {
-				return nil, fmt.Errorf("%q spent less than nothing in %s", app, month)
+				return record{}, fmt.Errorf("%q spent less than nothing in %s", app, month)
 			}
 		}
 	}
-	return r.Months, nil
+	return r, nil
 }
 
 const monthFormat = "2006-01"
@@ -219,7 +256,7 @@ func (l *Ledger) add(month, app string, amount Amount) error {
 
 // save replaces the file in one step, so that a crash can't leave half of it.
 func (l *Ledger) save() error {
-	data, err := json.MarshalIndent(record{Unit: unit, Months: l.months}, "", "  ")
+	data, err := json.MarshalIndent(record{Unit: unit, Limits: l.limits, Months: l.months}, "", "  ")
 	if err != nil {
 		return err
 	}
