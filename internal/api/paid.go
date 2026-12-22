@@ -70,14 +70,8 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 	rewrite := proxy.Rewrite
 	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
 		rewrite(pr)
-		header := make(http.Header)
-		for _, name := range openRouterHeaders {
-			if values := pr.Out.Header.Values(name); len(values) > 0 {
-				header[name] = values
-			}
-		}
-		header.Set("Authorization", "Bearer "+s.openRouterKey)
-		pr.Out.Header = header
+		pr.Out.Header = pickHeaders(pr.Out.Header, openRouterHeaders)
+		pr.Out.Header.Set("Authorization", "Bearer "+s.openRouterKey)
 		pr.Out.URL.RawQuery = "" // it could hold a credential too
 	}
 	// The output limit covers reasoning with most providers, but not with all.
@@ -90,6 +84,17 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, app ke
 		highest:   rates.Highest(size.input, outputTokens),
 		bill:      new(openRouterBill),
 	})
+}
+
+// pickHeaders returns the headers in h that have one of names.
+func pickHeaders(h http.Header, names []string) http.Header {
+	picked := make(http.Header)
+	for _, name := range names {
+		if values := h.Values(name); len(values) > 0 {
+			picked[name] = values
+		}
+	}
+	return picked
 }
 
 // defaultOutput returns the output limit for a request that has none. It is as
@@ -207,7 +212,7 @@ func (s *Server) sendPaid(w http.ResponseWriter, r *http.Request, proxy *httputi
 	var limitErr *spending.LimitError
 	if errors.As(err, &limitErr) {
 		s.logger.Warn("Refused a paid request", "app", req.app, "model", req.model, "reason", err)
-		writeError(w, r, http.StatusPaymentRequired, err.Error()+". Lower max_tokens, wait for running requests or next month (UTC), or raise the limit in orca.yaml")
+		writeError(w, r, http.StatusPaymentRequired, err.Error()+". Lower the output limit, wait for running requests or next month (UTC), or raise the limit in orca.yaml")
 		return
 	}
 	if err != nil {

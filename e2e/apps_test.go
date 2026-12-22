@@ -118,6 +118,49 @@ func TestClaudeCodeWithOpenRouter(t *testing.T) {
 	}
 }
 
+// Orca refuses request fields that could add to the cost, so an Antigravity
+// update that sends a new one would stop it from working.
+func TestAntigravityCLI(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "agy")
+	cloud := startFakeProvider(t)
+	orca := startOrca(t, []string{"GEMINI_API_KEY=provider-key"},
+		"-gemini_url="+cloud.url, "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	key := orca.createKey(t, "antigravity")
+	home := t.TempDir()
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("Creating the settings directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"modelProvider":"gemini"}`), 0o600); err != nil {
+		t.Fatalf("Writing settings: %v", err)
+	}
+
+	out, err := runApp(t, []string{
+		"HOME=" + home,
+		"GEMINI_API_KEY=" + key,
+		"GOOGLE_GEMINI_BASE_URL=" + orca.address,
+	}, "agy", "--no-server", "--model", "gemini-4-hydrogen-low", "-p", "Reply with only the word OK.")
+	if err != nil {
+		t.Fatalf("Antigravity failed: %v\n%s", err, out)
+	}
+	if got, want := strings.TrimSpace(out), "OK"; got != want {
+		t.Errorf("Antigravity printed %q, want %q", got, want)
+	}
+	requests := cloud.received()
+	if len(requests) == 0 {
+		t.Error("Google received no requests, want Antigravity's prompt")
+	}
+	for _, req := range requests {
+		if got, want := req.header.Get("X-Goog-Api-Key"), "provider-key"; got != want {
+			t.Errorf("Google received X-Goog-Api-Key = %q, want %q", got, want)
+		}
+	}
+	if got := cloud.orcaKeyHeaders(); len(got) > 0 {
+		t.Errorf("Google received Orca keys in headers %q, want none", got)
+	}
+}
+
 // openClawEnv writes settings that connect OpenClaw to Orca, and returns the
 // environment to run it in. It turns tools off, as docs/apps.md recommends for
 // local models.

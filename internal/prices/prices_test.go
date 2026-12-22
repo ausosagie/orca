@@ -86,6 +86,58 @@ func TestClaudeRatesCoverEveryCost(t *testing.T) {
 	}
 }
 
+func TestGeminiCost(t *testing.T) {
+	const million = 1_000_000
+	tests := []struct {
+		name  string
+		model string
+		usage GeminiUsage
+		want  float64
+	}{
+		{name: "input_that_may_be_stored", model: "gemini-4-neon", usage: GeminiUsage{Prompt: million}, want: 3.75},
+		{name: "input", model: "gemini-3.8-flash", usage: GeminiUsage{Prompt: million}, want: 1.50},
+		{name: "partly_cached", model: "gemini-3.8-flash", usage: GeminiUsage{Prompt: 3 * million, Cached: 2 * million}, want: 1.50 + 0.30},
+		{name: "input_from_tools", model: "gemini-3.8-flash", usage: GeminiUsage{ToolPrompt: million}, want: 1.50},
+		{name: "output", model: "gemini-4-neon", usage: GeminiUsage{Reply: million, Thoughts: 2 * million}, want: 45},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			model, ok := GeminiModel(test.model)
+			if !ok {
+				t.Fatalf("GeminiModel(%q) is not known", test.model)
+			}
+			if got := model.Cost(test.usage); !isClose(got, test.want) {
+				t.Errorf("Cost(%+v) = %v, want %v", test.usage, got, test.want)
+			}
+		})
+	}
+	for name, model := range geminiModels {
+		if want := strings.HasPrefix(name, "gemini-4-") || name == "gemini-helium"; model.cacheWrites != want {
+			t.Errorf("%s: cacheWrites = %t, want %t", name, model.cacheWrites, want)
+		}
+	}
+	if _, ok := GeminiModel("gemini-9"); ok {
+		t.Error("GeminiModel(\"gemini-9\") is known, want it unknown")
+	}
+}
+
+// The highest cost must hold however the same tokens are used.
+func TestGeminiRatesCoverEveryCost(t *testing.T) {
+	const input, output = 200_000, 1000
+	for name, model := range geminiModels {
+		highest := model.Rates().Highest(input, output)
+		for _, usage := range []GeminiUsage{
+			{Prompt: input, Reply: output},
+			{Prompt: input, Cached: input, Thoughts: output},
+			{Prompt: input / 2, ToolPrompt: input / 2, Reply: output},
+		} {
+			if got := model.Cost(usage); got > highest && !isClose(got, highest) {
+				t.Errorf("%s: Cost(%+v) = %v, want at most %v", name, usage, got, highest)
+			}
+		}
+	}
+}
+
 // fakeModel returns a model as OpenRouter lists it.
 func fakeModel(id, output, pricing string, maxOutput int) string {
 	return fmt.Sprintf(`{"id":%q,"context_length":5000,"architecture":{"output_modalities":[%s]},"pricing":%s,"top_provider":{"max_completion_tokens":%d}}`, id, output, pricing, maxOutput)

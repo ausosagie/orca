@@ -24,7 +24,7 @@ type Record struct {
 	App       string    `json:"app,omitempty"` // empty if the app has no Orca key
 	Requested string    `json:"requested"`     // the model that the app asked for
 	Model     string    `json:"model"`         // the model that Orca sent it to
-	Provider  string    `json:"provider"`      // "ollama", "anthropic" or "openrouter"
+	Provider  string    `json:"provider"`      // "ollama", "anthropic", "openrouter" or "gemini"
 	Status    int       `json:"status"`        // HTTP status, or 0 if there was no reply
 	Seconds   float64   `json:"seconds"`       // time until the reply ended
 

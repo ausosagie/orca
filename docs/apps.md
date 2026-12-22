@@ -71,11 +71,12 @@ This shows whether Orca is running, what its own API keys spent, and where each 
 
 ## Paid models and spending limits
 
-Orca can pay for Claude models with an Anthropic key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. Both are off until you set a monthly limit. Put the keys in Orca's environment:
+Orca can pay for Claude models with an Anthropic key, for Gemini models with a Google key, and for other cloud models with an [OpenRouter](https://openrouter.ai) key. All are off until you set a monthly limit. Put the keys in Orca's environment:
 
 ```sh
 export OPENROUTER_API_KEY=...
 export ANTHROPIC_API_KEY=...   # optional
+export GEMINI_API_KEY=...      # optional, for apps that use Gemini's API format
 orca serve
 ```
 
@@ -90,7 +91,7 @@ openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
 An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
 
 - **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead, unless the app asked for [`orca/auto`](#letting-orca-choose).
-- **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write.
+- **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write. Requests in Gemini's format must set `maxOutputTokens`.
 - **If a reply is cut off, the full amount set aside counts as spent**, because the real cost is unknown. This includes replies that you cancel.
 - **Requests are limited to text, images and tools that run in the app.** Orca refuses options that could add to the cost, such as web search, documents, backup models and faster processing.
 - **Limits don't cover an app's own credential**, such as your Claude sign-in.
@@ -98,7 +99,7 @@ An app asks for a model by its OpenRouter name, in either API format. It needs i
 - **A few providers don't count reasoning towards `max_tokens`.** Orca allows for a reasoning budget if the request sets one. Otherwise a reply from them can cost more than Orca set aside, and the real cost then counts.
 - **OpenRouter's own settings still apply.** Plugins that you turn on in your OpenRouter account can add costs that Orca can't foresee. A credit limit on the OpenRouter key is a good second safeguard.
 
-Anthropic has no API for its prices, so Orca has a built-in list. It refuses to pay for a Claude model that isn't on it.
+Anthropic and Google have no API for their prices, so Orca has built-in lists. It refuses to pay for a Claude or Gemini model that isn't on them. For some Gemini models it counts slightly more than Google charges, because Google doesn't report everything that affects the price.
 
 ## Claude Code
 
@@ -124,6 +125,29 @@ claude
 Models differ in how well they use Claude Code's tools. See [what was tested](findings.md#openrouter).
 
 **Free models** have names that end in `:free`. They still need an OpenRouter key and a `monthly_limit`. Without credits, OpenRouter allows 20 requests a minute and 50 a day, and Claude Code sends several for each task. Check your OpenRouter privacy settings first, because some free providers may keep your prompts.
+
+## Antigravity CLI
+
+The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app has no setting for another address. Tested with `agy` 1.6.2 and a fake Gemini server, not with Google itself.
+
+1. Start Orca with Google's key in `GEMINI_API_KEY`, and set a [spending limit](#paid-models-and-spending-limits).
+2. Create a key with `orca keys create antigravity`.
+3. Add this to `~/.gemini/antigravity-cli/settings.json`:
+
+   ```json
+   { "modelProvider": "gemini" }
+   ```
+
+4. Start `agy` with the Orca key in place of Google's. Setting it for this command only keeps the two keys apart:
+
+   ```sh
+   GEMINI_API_KEY=orca_... GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4141 agy --model gemini-4-hydrogen-low
+   ```
+
+- **Allow for about $0.60 for each running request** with Gemini 4 Hydrogen, or $1.20 with Neon. `agy` asks for up to 65,536 output tokens, so Orca sets that much aside until the reply ends. A long conversation adds up to $0.19 for each 100 KB with Hydrogen, or $0.38 with Neon. Real costs are usually far lower, but a reply that you cancel counts in full.
+- **These models work:** Gemini 4 Carbon, Neon and Hydrogen, Gemini Helium, and Gemini 3.8 and 3.6 Flash.
+- **Web search and documents such as PDFs don't work.** Orca refuses them because they could add to the cost.
+- **Only Gemini models are available in this format**, not `orca/batch`, `orca/auto` or OpenRouter models.
 
 ## OpenClaw
 

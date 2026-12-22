@@ -1,8 +1,8 @@
 # Orca
 
-Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com)) or in the cloud (Anthropic or [OpenRouter](https://openrouter.ai)).
+Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com)) or in the cloud (Anthropic, Google or [OpenRouter](https://openrouter.ai)).
 
-It works with Claude Code, OpenClaw, and other apps that use the Anthropic or OpenAI chat API and let you change its address.
+It works with Claude Code, OpenClaw, the Antigravity CLI, and other apps that use the Anthropic, OpenAI or Gemini API and let you change its address.
 
 > **Status:** early development. Orca runs on one device and has only been tested on macOS. Settings may still change.
 
@@ -14,9 +14,10 @@ It works with Claude Code, OpenClaw, and other apps that use the Anthropic or Op
 - **Shows where requests went.** `orca status` lists models, tokens, time and what Orca paid. Orca never saves text from prompts or replies.
 
 ```
-Claude Code ─┐                                  ┌─> Ollama, on this device
-OpenClaw ────┼─> Orca (http://127.0.0.1:4141) ──┼─> Anthropic
-Your scripts ┘                                  └─> OpenRouter
+Claude Code ─────┐                                  ┌─> Ollama, on this device
+OpenClaw ────────┼─> Orca (http://127.0.0.1:4141) ──┼─> Anthropic
+Antigravity CLI ─┤                                  ├─> Google
+Your scripts ────┘                                  └─> OpenRouter
 ```
 
 ## Try it
@@ -49,6 +50,7 @@ Next, [connect your apps](docs/apps.md), which also covers app keys, settings an
 | `orca/auto` | Your local model if it can answer in time, otherwise an OpenRouter model that you allowed |
 | `claude-...` | Anthropic |
 | `claude-...`, for one of Claude Code's small side requests | A local model if you set one up and it can answer in time, otherwise Anthropic |
+| `gemini-...`, in Gemini's API format | Google |
 | An OpenRouter model that you allowed | OpenRouter |
 | Anything else | Nowhere: the app gets an error |
 
@@ -66,7 +68,7 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 
 ## Learn more
 
-- [Connecting apps](docs/apps.md): setup for Claude Code and OpenClaw, keys, settings and spending limits
+- [Connecting apps](docs/apps.md): setup for Claude Code, OpenClaw and the Antigravity CLI, keys, settings and spending limits
 - [Design](docs/design.md): how Orca works, and the rules it must follow
 - [Findings](docs/findings.md): measurements of local models and apps
 
@@ -74,7 +76,7 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 
 ```sh
 go test ./...                     # uses fake providers, so it costs nothing
-go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw and Ollama
+go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw, Antigravity CLI and Ollama
 ```
 
 The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide).

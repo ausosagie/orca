@@ -327,3 +327,29 @@ func TestAutoModel(t *testing.T) {
 		t.Error("Cloud provider received no requests, want the first one")
 	}
 }
+
+// Each provider must only get its own key.
+func TestGeminiSettings(t *testing.T) {
+	t.Parallel()
+	google, other := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=openrouter-key", "ANTHROPIC_API_KEY=anthropic-key"},
+		"-gemini_url="+google.url, "-openrouter_url="+other.url, "-anthropic_url="+other.url, "-monthly_limit=5")
+	key := orca.createKey(t, "app")
+
+	const body = `{"contents":[{"parts":[{"text":"Reply OK"}]}],"generationConfig":{"maxOutputTokens":10}}`
+	status, reply := post(t, orca.address+"/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", map[string]string{"X-Goog-Api-Key": key}, body)
+
+	if status != http.StatusOK || reply != geminiStream {
+		t.Errorf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, geminiStream)
+	}
+	requests := google.received()
+	if len(requests) != 1 {
+		t.Fatalf("Google received %d requests, want 1", len(requests))
+	}
+	if got, want := requests[0].header.Get("X-Goog-Api-Key"), "google-key"; got != want {
+		t.Errorf("Google received X-Goog-Api-Key = %q, want %q", got, want)
+	}
+	if got := len(other.received()); got != 0 {
+		t.Errorf("Other providers received %d requests, want 0", got)
+	}
+}

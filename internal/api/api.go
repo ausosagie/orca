@@ -73,6 +73,11 @@ type Options struct {
 	OpenRouterURL    *url.URL
 	OpenRouterKey    string
 
+	// GeminiKey pays for requests in Gemini's format, which are sent to GeminiURL.
+	// If it is set, GeminiURL is required.
+	GeminiURL *url.URL
+	GeminiKey string
+
 	// Ledger limits what Orca's own keys may spend. If it is nil, they may not
 	// spend anything.
 	Ledger *spending.Ledger
@@ -114,6 +119,8 @@ type Server struct {
 	openRouterKey    string
 	openRouterPrices *prices.OpenRouter // nil if openRouterModels is empty
 	ledger           *spending.Ledger   // nil if Orca may not spend anything
+	geminiURL        *url.URL
+	geminiKey        string
 
 	batch         *localModel  // the batch model, measured once orca/auto needs it
 	measuring     sync.RWMutex // locked while the batch model is measured
@@ -142,6 +149,8 @@ func New(opts Options) *Server {
 		openRouterURL:    opts.OpenRouterURL,
 		openRouterKey:    opts.OpenRouterKey,
 		ledger:           opts.Ledger,
+		geminiURL:        opts.GeminiURL,
+		geminiKey:        opts.GeminiKey,
 	}
 	s.batch = &localModel{name: opts.BatchModel, ollama: s.ollama}
 	s.maxWait = opts.MaxWait
@@ -163,6 +172,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST /v1/messages", s.identified(s.serveMessages))
 	s.mux.HandleFunc("POST "+countTokensPath, s.identified(s.serveCountTokens))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
+	s.mux.HandleFunc("POST /v1beta/models/{call}", s.identified(s.serveGemini))
 	s.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, HealthReply) // fails only if nobody is waiting for it
 	})
@@ -327,8 +337,8 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 		writeError(w, r, http.StatusForbidden, "this request is signed in with a Claude account, start Orca with -forward_claude_login to allow that")
 		return
 	}
-	if hasOpenRouterKey(r.Header) {
-		writeError(w, r, http.StatusForbidden, "this request has a key for OpenRouter, which can't go to Anthropic, remove it or choose another model")
+	if hasOtherKey(r.Header) {
+		writeError(w, r, http.StatusForbidden, "this request has a key for OpenRouter or Google, which can't go to Anthropic, remove it or choose another model")
 		return
 	}
 	hasCredential := hasValue(r.Header, "Authorization") || hasValue(r.Header, "X-Api-Key")
@@ -441,7 +451,7 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 func takeKey(h http.Header) string {
 	key := h.Get(keyHeader)
 	h.Del(keyHeader)
-	for _, name := range []string{"X-Api-Key", "Authorization"} {
+	for _, name := range []string{"X-Api-Key", "Authorization", geminiKeyHeader} {
 		// The key can follow a word such as "Bearer" and any amount of space.
 		value := strings.Join(h.Values(name), " ")
 		start := strings.Index(value, keys.Prefix)
@@ -453,6 +463,7 @@ func takeKey(h http.Header) string {
 		}
 		h.Del(name)
 	}
+	h.Del(geminiKeyHeader) // Orca only uses its own, and no other provider may see it
 	return key
 }
 
@@ -465,12 +476,10 @@ func hasValue(h http.Header, name string) bool {
 // readRequest returns a request's body and the model it asks for. The body can
 // still be forwarded afterwards.
 func readRequest(r *http.Request) (body []byte, model string, err error) {
-	body, err = io.ReadAll(r.Body)
+	body, err = readBody(r)
 	if err != nil {
-		return nil, "", fmt.Errorf("read request body: %w", err)
+		return nil, "", err
 	}
-	setBody(r, body)
-
 	// Decoding into a struct would also accept "Model", which providers may read
 	// differently from Orca. Map keys must match exactly.
 	var fields map[string]json.RawMessage
@@ -481,6 +490,16 @@ func readRequest(r *http.Request) (body []byte, model string, err error) {
 		return nil, "", errors.New("request does not name a model")
 	}
 	return body, model, nil
+}
+
+// readBody returns a request's body, which can still be forwarded afterwards.
+func readBody(r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read request body: %w", err)
+	}
+	setBody(r, body)
+	return body, nil
 }
 
 func setBody(r *http.Request, body []byte) {
@@ -560,10 +579,14 @@ func usesClaudeLogin(h http.Header) bool {
 	return hasValue(h, "Authorization") && strings.Contains(strings.Join(h.Values("Anthropic-Beta"), ","), "oauth")
 }
 
-// hasOpenRouterKey reports whether a request has a key that belongs to
-// OpenRouter.
-func hasOpenRouterKey(h http.Header) bool {
-	return strings.Contains(credentials(h), "sk-or-")
+// hasOtherKey reports whether a request has a key that belongs to OpenRouter or
+// Google. Google also has keys that start differently, which look like any text.
+func hasOtherKey(h http.Header) bool {
+	c := credentials(h)
+	return strings.Contains(c, "sk-or-") || slices.ContainsFunc(strings.Fields(c), func(word string) bool {
+		// Another key could have these letters further on by chance.
+		return strings.HasPrefix(word, "AIza")
+	})
 }
 
 // credentials returns everything in the headers that carry a provider's

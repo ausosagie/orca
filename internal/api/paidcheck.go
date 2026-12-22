@@ -50,16 +50,8 @@ type paidSize struct {
 // checkPaidRequest returns the size of a request that Orca would pay for. It
 // returns an error if the request could cost more than its size suggests.
 func checkPaidRequest(body []byte) (paidSize, error) {
-	if !utf8.Valid(body) { // decoding would change its size
-		return paidSize{}, errors.New("request body is not valid UTF-8")
-	}
-	if err := checkUniqueFields(json.NewDecoder(bytes.NewReader(body))); err != nil {
-		return paidSize{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber() // keeps large numbers exact
-	var request map[string]any
-	if err := decoder.Decode(&request); err != nil {
+	request, err := decodePaidRequest(body)
+	if err != nil {
 		return paidSize{}, err
 	}
 	for name, value := range request {
@@ -86,10 +78,35 @@ func checkPaidRequest(body []byte) (paidSize, error) {
 	if err != nil {
 		return paidSize{}, err
 	}
-	// Every token stands for at least one byte, so text can't have more tokens
-	// than the request has bytes. The data of an image isn't read as text.
-	input := len(body) - images.bytes + images.count*paidImageTokens + hiddenTokens
-	return paidSize{input: input, output: output, reasoning: reasoning}, nil
+	return paidSize{input: inputLimit(body, images), output: output, reasoning: reasoning}, nil
+}
+
+// decodePaidRequest decodes a request body. It returns an error if a provider
+// could read the body differently from Orca.
+func decodePaidRequest(body []byte) (map[string]any, error) {
+	if !utf8.Valid(body) { // decoding would change its size
+		return nil, errors.New("request body is not valid UTF-8")
+	}
+	if !json.Valid(body) { // also if more data follows the object
+		return nil, errors.New("request body is not valid JSON")
+	}
+	if err := checkUniqueFields(json.NewDecoder(bytes.NewReader(body))); err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber() // keeps large numbers exact
+	var request map[string]any
+	if err := decoder.Decode(&request); err != nil {
+		return nil, fmt.Errorf("request body is not a JSON object: %w", err)
+	}
+	return request, nil
+}
+
+// inputLimit returns the most input tokens that a request with these images can
+// have. Every token stands for at least one byte, so text can't have more tokens
+// than the request has bytes. The data of an image isn't read as text.
+func inputLimit(body []byte, found images) int {
+	return len(body) - found.bytes + found.count*paidImageTokens + hiddenTokens
 }
 
 // checkPaidOptions returns an error if a field has a value that adds to the cost.

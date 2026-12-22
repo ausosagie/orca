@@ -21,6 +21,8 @@ type bill interface {
 	add(report json.RawMessage) error
 	// cost returns the cost in US dollars, and whether it is known.
 	cost() (dollars float64, known bool)
+	// isFree reports whether a request that fails with status costs nothing.
+	isFree(status int) bool
 }
 
 // claudeBill is a bill from Anthropic, which reports tokens but not prices.
@@ -41,6 +43,8 @@ func (b *claudeBill) add(report json.RawMessage) error {
 	return json.Unmarshal(report, &b.usage) // keeps the fields that report leaves out
 }
 
+func (b *claudeBill) isFree(status int) bool { return isFree(status) }
+
 func (b *claudeBill) cost() (float64, bool) {
 	return b.model.Cost(b.usage), b.known
 }
@@ -59,6 +63,8 @@ type openRouterBill struct {
 func (b *openRouterBill) add(report json.RawMessage) error {
 	return json.Unmarshal(report, &b.usage)
 }
+
+func (b *openRouterBill) isFree(status int) bool { return isFree(status) }
 
 func (b *openRouterBill) cost() (float64, bool) {
 	if b.usage.Cost == nil {
@@ -90,6 +96,7 @@ type meter struct {
 	stream   bool
 	left     int64  // bytes of the reply still to come, or negative if unknown
 	unread   []byte // the unfinished line of a stream, or a whole reply
+	stopped  bool   // whether a stream in Gemini's format said that the model is done
 	finished bool   // whether the end of a stream was seen, or a whole reply was read
 	reported bool   // whether the final usage was reported
 	tooLong  bool   // whether unread passed maxUnread, so m stopped reading
@@ -184,6 +191,15 @@ func (m *meter) readObject(data []byte) {
 		Message struct {
 			Usage json.RawMessage `json:"usage"`
 		} `json:"message"`
+
+		// Gemini's format.
+		UsageMetadata json.RawMessage `json:"usageMetadata"`
+		Candidates    []struct {
+			FinishReason string `json:"finishReason"`
+		} `json:"candidates"`
+		PromptFeedback struct {
+			BlockReason string `json:"blockReason"`
+		} `json:"promptFeedback"`
 	}
 	if err := json.Unmarshal(data, &object); err != nil {
 		m.fail(err)
@@ -194,7 +210,7 @@ func (m *meter) readObject(data []byte) {
 	}
 	// A stream in Anthropic's format starts with a message that reports the input,
 	// and gives the final usage in a later event.
-	for _, report := range []json.RawMessage{object.Message.Usage, object.Usage} {
+	for _, report := range []json.RawMessage{object.Message.Usage, object.Usage, object.UsageMetadata} {
 		if isMissing(report) {
 			continue
 		}
@@ -208,8 +224,17 @@ func (m *meter) readObject(data []byte) {
 			m.reportErr = err
 		}
 	}
-	m.reported = m.reported || !isMissing(object.Usage)
+	m.reported = m.reported || !isMissing(object.Usage) || !isMissing(object.UsageMetadata)
 	if object.Type == "message_stop" { // ends a stream in Anthropic's format
+		m.finished = true
+	}
+	// A stream in Gemini's format has no event for its end. Every event can report
+	// the usage so far, which is final once the model has stopped.
+	m.stopped = m.stopped || object.PromptFeedback.BlockReason != ""
+	for _, candidate := range object.Candidates {
+		m.stopped = m.stopped || candidate.FinishReason != ""
+	}
+	if m.stopped && !isMissing(object.UsageMetadata) {
 		m.finished = true
 	}
 }
@@ -223,7 +248,7 @@ func (m *meter) fail(err error) {
 // cost returns what the request cost in US dollars, and whether that is known.
 // Call it once the reply has been read.
 func (m *meter) cost() (dollars float64, known bool) {
-	if isFree(m.status) {
+	if m.bill.isFree(m.status) {
 		return 0, true
 	}
 	if !m.complete() {
@@ -255,8 +280,8 @@ func (m *meter) complete() bool {
 	return m.finished && m.reported && m.err == nil
 }
 
-// isFree reports whether a request that fails with status costs nothing. For
-// errors at a model's provider, OpenRouter promises that on
+// isFree reports whether a request that fails with status costs nothing at
+// Anthropic and OpenRouter. For errors at a model's provider, OpenRouter promises that on
 // https://openrouter.ai/docs/guides/features/zero-completion-insurance. After a
 // timeout, the model may have kept working.
 func isFree(status int) bool {

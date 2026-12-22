@@ -97,6 +97,39 @@ func TestServeRejectsUnsafeOpenRouterSettings(t *testing.T) {
 	}
 }
 
+func TestServeRejectsUnsafeGeminiSettings(t *testing.T) {
+	tests := []struct {
+		name     string
+		variable string
+		key      string
+		url      string
+		wantErr  string
+	}{
+		{name: "orca_key_as_provider_key", variable: "GEMINI_API_KEY", key: "orca_secret", wantErr: "holds an Orca key"},
+		{name: "anthropic_key", variable: "GEMINI_API_KEY", key: "sk-ant-secret", wantErr: "another provider's key"},
+		{name: "openrouter_key", variable: "GEMINI_API_KEY", key: "sk-or-secret", wantErr: "another provider's key"},
+		{name: "google_key_for_anthropic", variable: "ANTHROPIC_API_KEY", key: "AIzasecret", wantErr: "another provider's key"},
+		{name: "google_key_for_openrouter", variable: "OPENROUTER_API_KEY", key: "AIzasecret", wantErr: "another provider's key"},
+		{name: "unencrypted", variable: "GEMINI_API_KEY", url: "http://generativelanguage.googleapis.com", wantErr: "invalid -gemini_url: it must start with https"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(test.variable, test.key)
+			args := []string{"-port=-1", "-config_dir=" + t.TempDir()}
+			if test.url != "" {
+				args = append(args, "-gemini_url="+test.url)
+			}
+			err := serve(args)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("serve(%q) = %v, want an error containing %q", args, err, test.wantErr)
+			}
+			if test.key != "" && strings.Contains(err.Error(), test.key) {
+				t.Errorf("serve = %v, want an error without the key", err)
+			}
+		})
+	}
+}
+
 func TestSpendingLimits(t *testing.T) {
 	tests := []struct {
 		name string

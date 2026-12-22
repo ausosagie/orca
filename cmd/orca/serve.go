@@ -36,6 +36,7 @@ func serve(args []string) error {
 	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
 	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas; orca/auto uses the first (default: none)")
+	geminiURL := flags.String("gemini_url", "https://generativelanguage.googleapis.com", "Gemini API address")
 	monthlyLimit := flags.Float64(limitFlag, 0, "most that Orca's own API keys may spend in a month (UTC), in US dollars (default: nothing)")
 	monthlyLimitPerApp := flags.Float64(appLimitFlag, 0, "most that each app may spend of "+limitFlag+" (default: all of it)")
 	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for a local model before a cloud model answers instead")
@@ -63,11 +64,19 @@ func serve(args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid -openrouter_url: %w", err)
 	}
-	anthropicKey, err := providerKey("ANTHROPIC_API_KEY", "sk-or-")
+	geminiAddress, err := parseCloudURL(*geminiURL)
+	if err != nil {
+		return fmt.Errorf("invalid -gemini_url: %w", err)
+	}
+	anthropicKey, err := providerKey("ANTHROPIC_API_KEY", openRouterPrefix, googlePrefix)
 	if err != nil {
 		return err
 	}
-	openRouterKey, err := providerKey("OPENROUTER_API_KEY", "sk-ant-")
+	openRouterKey, err := providerKey("OPENROUTER_API_KEY", anthropicPrefix, googlePrefix)
+	if err != nil {
+		return err
+	}
+	geminiKey, err := providerKey("GEMINI_API_KEY", anthropicPrefix, openRouterPrefix)
 	if err != nil {
 		return err
 	}
@@ -134,6 +143,8 @@ func serve(args []string) error {
 		OpenRouterModels:   cloudModels,
 		OpenRouterURL:      openRouterAddress,
 		OpenRouterKey:      openRouterKey,
+		GeminiURL:          geminiAddress,
+		GeminiKey:          geminiKey,
 		Ledger:             ledger,
 		Usage:              usage.NewLog(usageDir(*configDir)),
 		Logger:             logger,
@@ -163,6 +174,9 @@ func serve(args []string) error {
 
 	if len(cloudModels) > 0 && (openRouterKey == "" || ledger == nil) {
 		logger.Warn("OpenRouter is off, it needs OPENROUTER_API_KEY and " + limitFlag)
+	}
+	if geminiKey != "" && ledger == nil {
+		logger.Warn("Gemini is off, it needs " + limitFlag)
 	}
 	if ledger != nil {
 		logger.Info("Orca's own API keys have a spending limit", limitFlag, limits.Total, appLimitFlag, limits.PerApp, "openrouter_models", cloudModels)
@@ -241,16 +255,26 @@ func parseOpenRouterModels(list string) ([]string, error) {
 	return models, nil
 }
 
+// Prefixes of the providers' API keys. Google also has keys that start
+// differently.
+const (
+	anthropicPrefix  = "sk-ant-"
+	openRouterPrefix = "sk-or-"
+	googlePrefix     = "AIza"
+)
+
 // providerKey returns the provider's API key in an environment variable, or "" if
-// it isn't set. It refuses an Orca key, and a key with the prefix of the other
+// it isn't set. It refuses an Orca key, and a key with the prefix of another
 // provider, because Orca would send it to the wrong company.
-func providerKey(variable, otherPrefix string) (string, error) {
+func providerKey(variable string, otherPrefixes ...string) (string, error) {
 	key := os.Getenv(variable)
 	if strings.Contains(key, keys.Prefix) {
 		return "", fmt.Errorf("%s holds an Orca key, set it to the provider's key before starting Orca", variable)
 	}
-	if strings.Contains(key, otherPrefix) {
-		return "", fmt.Errorf("%s holds another provider's key", variable)
+	for _, prefix := range otherPrefixes {
+		if strings.Contains(key, prefix) {
+			return "", fmt.Errorf("%s holds another provider's key", variable)
+		}
 	}
 	return key, nil
 }

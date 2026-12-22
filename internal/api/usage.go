@@ -52,7 +52,7 @@ func meterReply(reply *localReply) *meter {
 	return m
 }
 
-// tokenReport is a provider's report of the tokens it used, in either API format.
+// tokenReport is a provider's report of the tokens it used, in any API format.
 type tokenReport struct {
 	// Anthropic's format. The three input fields don't overlap.
 	Input      int64 `json:"input_tokens"`
@@ -66,13 +66,21 @@ type tokenReport struct {
 		Cached int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	Completion int64 `json:"completion_tokens"`
+
+	// Gemini's format. The prompt includes what was cached, and the reply doesn't
+	// include thoughts.
+	GeminiPrompt     int64 `json:"promptTokenCount"`
+	GeminiCached     int64 `json:"cachedContentTokenCount"`
+	GeminiToolPrompt int64 `json:"toolUsePromptTokenCount"`
+	GeminiReply      int64 `json:"candidatesTokenCount"`
+	GeminiThoughts   int64 `json:"thoughtsTokenCount"`
 }
 
-// total combines both formats, of which a report uses only one.
+// total combines the formats, of which a report uses only one.
 func (t tokenReport) total() usage.Tokens {
 	return usage.Tokens{
-		Input:  t.Input + t.CacheRead + t.CacheWrite + t.Prompt,
-		Cached: t.CacheRead + t.PromptDetails.Cached,
-		Output: t.Output + t.Completion,
+		Input:  t.Input + t.CacheRead + t.CacheWrite + t.Prompt + t.GeminiPrompt + t.GeminiToolPrompt,
+		Cached: t.CacheRead + t.PromptDetails.Cached + t.GeminiCached,
+		Output: t.Output + t.Completion + t.GeminiReply + t.GeminiThoughts,
 	}
 }

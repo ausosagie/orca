@@ -37,7 +37,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
   - `Connect`: a long-lived control stream for capabilities, heartbeats, load and job announcements.
   - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
 - **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
-- **No format translation in v1.** Anthropic-format requests go to Ollama, Anthropic or OpenRouter. OpenAI-format requests go to Ollama or OpenRouter.
+- **No format translation in v1.** Anthropic-format requests go to Ollama, Anthropic or OpenRouter. OpenAI-format requests go to Ollama or OpenRouter. Gemini-format requests go only to Google.
 - **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and `usage/` for one line about each request, in a file for each month. SQLite may replace the last one when there are several devices.
 
 ## How a request is routed

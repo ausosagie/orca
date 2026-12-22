@@ -197,7 +197,7 @@ type received struct {
 	body   string
 }
 
-// fakeProvider stands in for Anthropic, OpenRouter and Ollama. It answers "OK" in the format
+// fakeProvider stands in for Anthropic, OpenRouter, Google and Ollama. It answers "OK" in the format
 // of the endpoint it is called on, and records each request. It ignores failed
 // writes, because they mean that Orca has gone, which the test notices by itself.
 type fakeProvider struct {
@@ -223,6 +223,7 @@ func startFakeProvider(t *testing.T) *fakeProvider {
 	})
 	mux.HandleFunc("POST /v1/messages", p.answer(anthropicStream))
 	mux.HandleFunc("POST /v1/chat/completions", p.answer(openAIStream))
+	mux.HandleFunc("POST /v1beta/models/{call}", p.answer(geminiStream))
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	p.url = server.URL
@@ -325,6 +326,9 @@ data: {"type":"message_stop"}
 data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"cost":0.01}}
 
 data: [DONE]
+
+`
+	geminiStream = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2},"modelVersion":"fake","responseId":"r1"}
 
 `
 )
