@@ -1,6 +1,6 @@
-# Phase 0 findings
+# Findings
 
-Measured on 2026-12-21 with an M4 MacBook Air (32GB), Ollama 0.40.25 and Claude Code 2.1.334.
+Phase 0 was measured on 2026-12-21 with an M4 MacBook Air (32GB), Ollama 0.40.25 and Claude Code 2.1.334.
 
 **Conclusion:** the design holds. On this Mac, Claude Code's small side requests and batch jobs can run locally. Its main coding requests can't meet the 15 s limit, so they go to the cloud.
 
@@ -34,6 +34,19 @@ An earlier test of llama3.1 took 48 s for 8K tokens and 120 s for 16K. The tool 
 
 **Ollama silently cuts off long prompts.** With a 2,048-token context, a prompt of about 4,000 tokens returned a normal 200 reply, but the model had read only 1,027 tokens and had lost the start of the prompt. All three models load with a 32,768-token context by default on this Mac.
 
+## Claude Code's side requests on local models
+
+Added during Phase 1. The `auxiliary` request seen so far asks for a session title of two to five words, as JSON in a set format. The same request was sent through Orca with eight different session texts, with the model already loaded.
+
+| Model | Valid replies | Time per reply |
+|---|---|---|
+| llama3.1 (8B) | 7 of 8 | ~1 s |
+| gemma3 (4B) | 0 of 8 | ~2 s |
+
+- **Ollama doesn't enforce the format** on its Anthropic-style endpoint. The invalid replies weren't plain JSON, often because of Markdown around it. Orca checks each reply and sends the original request to Claude if the check fails.
+- **llama3.1's titles are usable but follow the instructions loosely.** Some were too long ("Set Up Postgres in Docker Compose and Add a Healthcheck") or vague ("Checkout Test").
+- **Ollama's own API does enforce the format.** `gemma3` gave valid JSON in 2 of 2 tries there. Using it would need format translation, which v1 avoids.
+
 ## What this means for Phase 1
 
 - **Route by request class first.** `auxiliary` requests are the first candidates for local models.
@@ -45,6 +58,6 @@ An earlier test of llama3.1 took 48 s for 8K tokens and 120 s for 16K. The tool 
 
 - Switching phase inside one session (plan, approve, then execute).
 - Moving a conversation from Claude to a local model and back.
-- Quality of local answers to `auxiliary` requests.
+- Other kinds of `auxiliary` request, and a side-by-side comparison with Claude's titles.
 - A larger mixture-of-experts model (~19GB download).
 - Any device other than this Mac.
