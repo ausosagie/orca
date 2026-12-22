@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ausosagie/orca/internal/api"
+	"github.com/ausosagie/orca/internal/ollama"
 )
 
 // serve runs the Orca server until it fails or the user stops it.
@@ -24,6 +25,8 @@ func serve(args []string) error {
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
 	batchModel := flags.String("batch_model", "llama3.1:latest", "Ollama model that serves orca/batch")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
+	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
+	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for the fast model before Claude answers instead")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -33,13 +36,19 @@ func serve(args []string) error {
 		return fmt.Errorf("unexpected argument %q (to turn a setting off, write -name=false)", flags.Arg(0))
 	}
 
-	anthropic, err := parseHTTPURL(*anthropicURL)
+	anthropicAddress, err := parseHTTPURL(*anthropicURL)
 	if err != nil {
 		return fmt.Errorf("invalid -anthropic_url: %w", err)
 	}
-	ollama, err := parseHTTPURL(*ollamaURL)
+	ollamaAddress, err := parseHTTPURL(*ollamaURL)
 	if err != nil {
 		return fmt.Errorf("invalid -ollama_url: %w", err)
+	}
+
+	for _, model := range []string{*batchModel, *fastModel} {
+		if ollama.IsCloudModel(model) {
+			return fmt.Errorf("%q runs on Ollama's cloud service, choose a model that runs on this device", model)
+		}
 	}
 
 	// Orca has no app keys yet, so only this device may connect. Opening the
@@ -49,14 +58,17 @@ func serve(args []string) error {
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	handler := api.New(api.Options{
+		AnthropicURL:       anthropicAddress,
+		OllamaURL:          ollamaAddress,
+		BatchModel:         *batchModel,
+		Logger:             logger,
+		ForwardClaudeLogin: *forwardLogin,
+		FastModel:          *fastModel,
+		MaxWait:            *maxWait,
+	})
 	server := &http.Server{
-		Handler: api.New(api.Options{
-			AnthropicURL:       anthropic,
-			OllamaURL:          ollama,
-			BatchModel:         *batchModel,
-			ForwardClaudeLogin: *forwardLogin,
-			Logger:             logger,
-		}),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -71,6 +83,14 @@ func serve(args []string) error {
 		serveErr <- server.Serve(listener)
 	}()
 	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "batch_model", *batchModel)
+
+	// Measuring is slow, so requests are served in the meantime. It ends by
+	// itself, or when ctx is cancelled.
+	go func() {
+		if err := handler.MeasureLocalModels(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("Could not measure the fast model, so Claude answers side requests until Orca restarts", "error", err)
+		}
+	}()
 
 	select {
 	case err := <-serveErr:

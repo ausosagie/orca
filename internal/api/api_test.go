@@ -22,8 +22,12 @@ type received struct {
 }
 
 // fakeProvider stands in for Anthropic or Ollama and records what it is sent.
+// Tests may change how it replies before sending it requests.
 type fakeProvider struct {
-	url *url.URL
+	url         *url.URL
+	contentType string
+	reply       string
+	delay       time.Duration // time to wait before replying
 
 	mu       sync.Mutex
 	requests []received
@@ -31,10 +35,14 @@ type fakeProvider struct {
 
 func newFakeProvider(t *testing.T) *fakeProvider {
 	t.Helper()
-	p := &fakeProvider{}
+	p := &fakeProvider{contentType: "application/json", reply: `{"ok":true}`}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/ps" {
+		switch r.URL.Path {
+		case "/api/ps":
 			writeReply(t, w, `{"models":[{"name":"local:latest","context_length":1000}]}`)
+			return
+		case "/api/generate": // a speed test: 500 tokens in one second
+			writeReply(t, w, `{"prompt_eval_count":500,"prompt_eval_duration":1000000000}`)
 			return
 		}
 		body, err := io.ReadAll(r.Body)
@@ -42,9 +50,16 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 			t.Errorf("Fake provider could not read the request body: %v", err)
 		}
 		p.mu.Lock()
-		defer p.mu.Unlock()
 		p.requests = append(p.requests, received{uri: r.RequestURI, header: r.Header, body: string(body)})
-		writeReply(t, w, `{"ok":true}`)
+		p.mu.Unlock()
+
+		select {
+		case <-time.After(p.delay):
+		case <-r.Context().Done():
+			return // Orca stopped waiting
+		}
+		w.Header().Set("Content-Type", p.contentType)
+		writeReply(t, w, p.reply)
 	}))
 	t.Cleanup(server.Close)
 	p.url = mustParseURL(t, server.URL)

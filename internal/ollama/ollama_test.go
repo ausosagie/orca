@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -92,5 +93,60 @@ func TestContextLength_Errors(t *testing.T) {
 				t.Errorf("ContextLength(%q) = %d, want an error", "small", got)
 			}
 		})
+	}
+}
+
+func TestMeasureSpeed(t *testing.T) {
+	tests := []struct {
+		name    string
+		reply   string
+		want    Speed
+		wantErr bool
+	}{
+		{
+			name:  "timed",
+			reply: `{"prompt_eval_count":400,"prompt_eval_duration":2000000000,"load_duration":1000000000}`,
+			want:  Speed{TokensPerSecond: 200, LoadTime: time.Second},
+		},
+		{name: "no_timing", reply: `{}`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.WriteString(w, test.reply); err != nil {
+					t.Errorf("Fake Ollama could not reply: %v", err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			u, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatalf("Parsing test server URL: %v", err)
+			}
+			got, err := New(u).MeasureSpeed(t.Context(), "small")
+			if gotErr := err != nil; gotErr != test.wantErr {
+				t.Fatalf("MeasureSpeed(%q) error = %v, want error: %t", "small", err, test.wantErr)
+			}
+			if got != test.want {
+				t.Errorf("MeasureSpeed(%q) = %+v, want %+v", "small", got, test.want)
+			}
+		})
+	}
+}
+
+func TestIsCloudModel(t *testing.T) {
+	tests := []struct {
+		model string
+		want  bool
+	}{
+		{model: "gemma4:cloud", want: true},
+		{model: "gpt-oss:120b-cloud", want: true},
+		{model: "llama3.1:latest"},
+		{model: "llama3.1"},
+		{model: "cloud:latest"},
+	}
+	for _, test := range tests {
+		if got := IsCloudModel(test.model); got != test.want {
+			t.Errorf("IsCloudModel(%q) = %t, want %t", test.model, got, test.want)
+		}
 	}
 }

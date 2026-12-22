@@ -25,18 +25,25 @@ func New(baseURL *url.URL) *Client {
 	return &Client{baseURL: baseURL, http: &http.Client{}}
 }
 
+// IsCloudModel reports whether a model's name says that Ollama runs it on its own
+// cloud service, as in "gemma4:cloud" or "gpt-oss:120b-cloud".
+func IsCloudModel(model string) bool {
+	_, tag, _ := strings.Cut(model, ":")
+	return tag == "cloud" || strings.HasSuffix(tag, "-cloud")
+}
+
 // ContextLength returns how many tokens the model can hold as currently loaded,
 // which can be far fewer than the model supports. It loads the model with
 // Ollama's default settings if needed, so the call may be slow.
 func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
-	if length, ok, err := c.loadedContextLength(ctx, model); err != nil || ok {
+	if length, ok, err := c.LoadedContextLength(ctx, model); err != nil || ok {
 		return length, err
 	}
 	// A generate request without a prompt only loads the model.
 	if err := c.call(ctx, http.MethodPost, "/api/generate", map[string]any{"model": model}, nil); err != nil {
 		return 0, fmt.Errorf("load %q: %w", model, err)
 	}
-	length, ok, err := c.loadedContextLength(ctx, model)
+	length, ok, err := c.LoadedContextLength(ctx, model)
 	if err != nil {
 		return 0, err
 	}
@@ -46,8 +53,9 @@ func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
 	return length, nil
 }
 
-// loadedContextLength reports false if the model isn't loaded.
-func (c *Client) loadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
+// LoadedContextLength is like ContextLength, but reports false instead of loading
+// the model.
+func (c *Client) LoadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
 	// Ollama lists models with a tag, even when they were requested without one.
 	if !strings.Contains(model, ":") {
 		model += ":latest"

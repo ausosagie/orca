@@ -4,6 +4,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,23 +14,26 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/ausosagie/orca/internal/ollama"
+	"github.com/ausosagie/orca/internal/router"
 )
 
 const (
-	// batchName is the model name apps use for background work.
-	batchName = "orca/batch"
 	// claudePrefix starts the name of every model that Anthropic serves. Orca
 	// refuses names it doesn't recognize, so that a mistyped local model never
 	// sends a private prompt to the cloud.
 	claudePrefix = "claude-"
 	// destinationHeader tells the app which model answered.
 	destinationHeader = "X-Orca-Destination"
+	// classHeader is Claude Code's label for the kind of request.
+	classHeader = "X-Claude-Code-Request-Class"
 )
 
-// Options configures a Server. Every field except ForwardClaudeLogin is
-// required.
+// Options configures a Server. AnthropicURL, OllamaURL, BatchModel and Logger
+// are required.
 type Options struct {
 	AnthropicURL *url.URL
 	OllamaURL    *url.URL
@@ -40,6 +44,12 @@ type Options struct {
 	// not an API key, to be passed on to Anthropic. The sign-in is never stored
 	// or logged.
 	ForwardClaudeLogin bool
+
+	// FastModel is an Ollama model that answers Claude Code's side requests,
+	// such as naming a session, when it can do so within MaxWait. Claude answers
+	// the rest. If FastModel is empty or MaxWait is zero, Claude answers them all.
+	FastModel string
+	MaxWait   time.Duration
 }
 
 // Server is an http.Handler that routes requests to models. It is safe for
@@ -52,6 +62,9 @@ type Server struct {
 	batchModel   string
 	forwardLogin bool
 	logger       *slog.Logger
+
+	fast          *fastModel   // nil if side requests always go to Claude
+	localRequests atomic.Int32 // requests that local models are working on
 }
 
 // New returns a Server configured by opts.
@@ -67,10 +80,29 @@ func New(opts Options) *Server {
 	// Ollama never needs the app's credentials, so they stop here.
 	s.local = s.newProxy(opts.OllamaURL, "ollama/"+opts.BatchModel, "Authorization", "X-Api-Key", "Cookie")
 
+	if opts.FastModel != "" {
+		s.fast = &fastModel{
+			name:    opts.FastModel,
+			maxWait: opts.MaxWait,
+			url:     opts.OllamaURL.JoinPath("/v1/messages"),
+			ollama:  s.ollama,
+		}
+	}
+
 	s.mux.HandleFunc("POST /v1/messages", s.serveMessages)
 	s.mux.HandleFunc("POST /v1/messages/count_tokens", s.serveCountTokens)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.serveChatCompletions)
 	return s
+}
+
+// MeasureLocalModels times the local models, which can take several seconds.
+// The Server works before and during the call, but doesn't use the fast model
+// until its speed is known.
+func (s *Server) MeasureLocalModels(ctx context.Context) error {
+	if s.fast == nil {
+		return nil
+	}
+	return s.fast.measure(ctx)
 }
 
 // ServeHTTP implements http.Handler.
@@ -86,12 +118,18 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
-	case model == batchName:
+	case model == router.BatchModel:
 		s.sendToOllama(w, r, body)
 	case strings.HasPrefix(model, claudePrefix):
+		if s.answerFast(w, r, body, model) {
+			return
+		}
+		if r.Context().Err() != nil {
+			return // the app disconnected, so nobody is waiting for a reply
+		}
 		s.sendToAnthropic(w, r)
 	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s and Claude models", model, batchName))
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s and Claude models", model, router.BatchModel))
 	}
 }
 
@@ -117,11 +155,45 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if model != batchName {
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, batchName))
+	if model != router.BatchModel {
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, router.BatchModel))
 		return
 	}
 	s.sendToOllama(w, r, body)
+}
+
+// answerFast answers a small side request with the local model. It reports
+// false, without replying, if Claude should answer instead.
+func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, body []byte, model string) bool {
+	if s.fast == nil {
+		return false
+	}
+	req := router.Request{
+		Model:    model,
+		Class:    r.Header.Get(classHeader),
+		TextOnly: isTextOnly(body),
+		Tokens:   estimatedTokens(body),
+	}
+	if req.Role() != router.RoleFast {
+		return false
+	}
+
+	busy := s.localRequests.Add(1) > 1
+	defer s.localRequests.Add(-1)
+	start := time.Now()
+	reply, err := s.fast.answer(r.Context(), req, body, busy)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		s.logger.Info("Local model skipped", "role", router.RoleFast, "model", s.fast.name, "reason", err, "after", elapsed)
+		return false
+	}
+	s.logger.Info("Request answered", "role", router.RoleFast, "by", "ollama", "model", s.fast.name, "took", elapsed)
+	w.Header().Set("Content-Type", reply.contentType)
+	w.Header().Set(destinationHeader, "ollama/"+s.fast.name)
+	if _, err := w.Write(reply.body); err != nil {
+		s.logger.Info("App disconnected before the reply was sent", "error", err)
+	}
+	return true
 }
 
 // sendToAnthropic forwards a request exactly as received.
@@ -130,13 +202,16 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusForbidden, "this request is signed in with a Claude account, start Orca with -forward_claude_login to allow that")
 		return
 	}
-	s.logger.Info("Routing request", "path", r.URL.Path, "to", "anthropic", "class", r.Header.Get("X-Claude-Code-Request-Class"))
+	s.logger.Info("Routing request", "path", r.URL.Path, "to", "anthropic", "class", r.Header.Get(classHeader))
 	s.anthropic.ServeHTTP(w, r)
 }
 
 // sendToOllama sends a request to the batch model, after checking that the
 // whole prompt fits. Ollama would otherwise cut it short without saying so.
 func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, body []byte) {
+	s.localRequests.Add(1)
+	defer s.localRequests.Add(-1)
+
 	contextTokens, err := s.ollama.ContextLength(r.Context(), s.batchModel)
 	if r.Context().Err() != nil {
 		return // the app disconnected, so nobody is waiting for a reply
@@ -146,8 +221,8 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, body []byt
 		writeError(w, r, http.StatusBadGateway, "local model unavailable: "+err.Error())
 		return
 	}
-	// Keep a quarter of the context free for the reply.
-	promptTokens, maxTokens := estimatedTokens(body), contextTokens*3/4
+	promptTokens := estimatedTokens(body)
+	maxTokens := router.LocalModel{ContextTokens: contextTokens}.MaxPromptTokens()
 	if promptTokens > maxTokens {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("prompt is too long: about %d tokens > %d maximum", promptTokens, maxTokens))
 		return
@@ -232,6 +307,43 @@ func withModel(body []byte, model string) ([]byte, error) {
 	}
 	fields["model"] = name
 	return json.Marshal(fields)
+}
+
+// isTextOnly reports whether a request in Anthropic's format has nothing but
+// text in it. Tools and connected servers are excluded because local models may
+// not support them, and because their settings can contain credentials.
+func isTextOnly(body []byte) bool {
+	var req struct {
+		Tools      []json.RawMessage `json:"tools"`
+		MCPServers []json.RawMessage `json:"mcp_servers"`
+		Messages   []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return false
+	}
+	if len(req.Tools) > 0 || len(req.MCPServers) > 0 {
+		return false
+	}
+	for _, message := range req.Messages {
+		var text string
+		if err := json.Unmarshal(message.Content, &text); err == nil {
+			continue // content can be a plain string instead of blocks
+		}
+		var blocks []struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(message.Content, &blocks); err != nil {
+			return false
+		}
+		for _, block := range blocks {
+			if block.Type != "text" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // estimatedTokens returns a deliberately high guess at a request's size. English

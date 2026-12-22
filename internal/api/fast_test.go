@@ -1,0 +1,272 @@
+package api
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	// titleRequest is shaped like the request Claude Code sends to name a
+	// session.
+	titleRequest = `{"model":"claude-sonnet-5-6", "tools":[], "messages":[], "output_config":{"format":{"type":"json_schema","schema":{"type":"object","required":["title"]}}}}`
+
+	goodTitle = `{"content":[{"type":"text","text":"{\"title\":\"Invoice retries\"}"}],"stop_reason":"end_turn"}`
+
+	goodTitleStream = `event: message_start
+data: {"type":"message_start","message":{}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"title\":"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"\"Invoice retries\"}"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+)
+
+// startFastOrca runs Orca with a fast model whose speed has been measured, and
+// returns its address.
+func startFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait time.Duration) string {
+	t.Helper()
+	orca := New(Options{
+		AnthropicURL:       anthropic.url,
+		OllamaURL:          ollama.url,
+		BatchModel:         "local",
+		Logger:             slog.New(slog.DiscardHandler),
+		ForwardClaudeLogin: true,
+		FastModel:          "local",
+		MaxWait:            maxWait,
+	})
+	if err := orca.MeasureLocalModels(t.Context()); err != nil {
+		t.Fatalf("Measuring the fake local model: %v", err)
+	}
+	server := httptest.NewServer(orca)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestFastRequestAnsweredLocally(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		reply       string
+	}{
+		{name: "complete_reply", contentType: "application/json", reply: goodTitle},
+		{name: "streamed_reply", contentType: "text/event-stream", reply: goodTitleStream},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			anthropic, ollama := newFakeProvider(t), newFakeProvider(t)
+			ollama.contentType, ollama.reply = test.contentType, test.reply
+			orca := startFastOrca(t, anthropic, ollama, 5*time.Second)
+
+			resp, got := post(t, orca+"/v1/messages", titleRequest, map[string]string{
+				classHeader: "auxiliary",
+				"X-Api-Key": "secret",
+				"Cookie":    "session=secret",
+			})
+
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got != test.reply {
+				t.Errorf("reply = %q, want %q", got, test.reply)
+			}
+			if h := resp.Header.Get("Content-Type"); h != test.contentType {
+				t.Errorf("Content-Type = %q, want %q", h, test.contentType)
+			}
+			if n := len(anthropic.received()); n != 0 {
+				t.Errorf("Anthropic received %d requests, want 0", n)
+			}
+			requests := ollama.received()
+			if len(requests) != 1 {
+				t.Fatalf("Ollama received %d requests, want 1", len(requests))
+			}
+			for _, name := range []string{"Authorization", "X-Api-Key", "Cookie"} {
+				if h := requests[0].header.Get(name); h != "" {
+					t.Errorf("Ollama received %s = %q, want it removed", name, h)
+				}
+			}
+		})
+	}
+}
+
+func TestFastRequestFallsBackToClaude(t *testing.T) {
+	const longWait = 5 * time.Second
+	tests := []struct {
+		name    string
+		class   string
+		body    string
+		reply   string // from the local model
+		stream  bool
+		delay   time.Duration
+		maxWait time.Duration
+	}{
+		{
+			name:    "main_request",
+			class:   "main",
+			body:    titleRequest,
+			reply:   goodTitle,
+			maxWait: longWait,
+		},
+		{
+			name:    "request_with_tools",
+			class:   "auxiliary",
+			body:    `{"model":"claude-sonnet-5-6", "tools":[{"name":"Bash"}]}`,
+			reply:   goodTitle,
+			maxWait: longWait,
+		},
+		{
+			name:    "request_with_server_credentials",
+			class:   "auxiliary",
+			body:    `{"model":"claude-sonnet-5-6", "mcp_servers":[{"authorization_token":"secret"}]}`,
+			reply:   goodTitle,
+			maxWait: longWait,
+		},
+		{
+			name:    "request_with_image",
+			class:   "auxiliary",
+			body:    `{"model":"claude-sonnet-5-6", "messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image"}]}]}`,
+			reply:   goodTitle,
+			maxWait: longWait,
+		},
+		{
+			name:    "haiku_without_label",
+			body:    `{"model":"claude-haiku-5-5", "messages":[]}`,
+			reply:   goodTitle,
+			maxWait: longWait,
+		},
+		{
+			name:    "text_around_json",
+			class:   "auxiliary",
+			body:    titleRequest,
+			reply:   "{\"content\":[{\"type\":\"text\",\"text\":\"```json\\n{\\\"title\\\":\\\"Invoices\\\"}\\n```\"}],\"stop_reason\":\"end_turn\"}",
+			maxWait: longWait,
+		},
+		{
+			name:    "missing_field",
+			class:   "auxiliary",
+			body:    titleRequest,
+			reply:   `{"content":[{"type":"text","text":"{\"name\":\"Invoices\"}"}],"stop_reason":"end_turn"}`,
+			maxWait: longWait,
+		},
+		{
+			name:    "empty_reply",
+			class:   "auxiliary",
+			body:    `{"model":"claude-sonnet-5-6"}`,
+			reply:   `{"content":[],"stop_reason":"end_turn"}`,
+			maxWait: longWait,
+		},
+		{
+			name:    "reply_cut_short",
+			class:   "auxiliary",
+			body:    `{"model":"claude-sonnet-5-6"}`,
+			reply:   `{"content":[{"type":"text","text":"Invoice re"}],"stop_reason":"max_tokens"}`,
+			maxWait: longWait,
+		},
+		{
+			name:    "stream_ends_early",
+			class:   "auxiliary",
+			body:    titleRequest,
+			reply:   `data: {"type":"content_block_delta","delta":{"text":"{\"title\":\"a\"}"}}` + "\n\n",
+			stream:  true,
+			maxWait: longWait,
+		},
+		{
+			name:    "reply_too_slow",
+			class:   "auxiliary",
+			body:    titleRequest,
+			reply:   goodTitle,
+			delay:   longWait,
+			maxWait: 300 * time.Millisecond,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			anthropic, ollama := newFakeProvider(t), newFakeProvider(t)
+			ollama.reply, ollama.delay = test.reply, test.delay
+			if test.stream {
+				ollama.contentType = "text/event-stream"
+			}
+			orca := startFastOrca(t, anthropic, ollama, test.maxWait)
+
+			resp, _ := post(t, orca+"/v1/messages", test.body, map[string]string{classHeader: test.class})
+
+			if got, want := resp.Header.Get(destinationHeader), "anthropic"; got != want {
+				t.Errorf("%s = %q, want %q", destinationHeader, got, want)
+			}
+			requests := anthropic.received()
+			if len(requests) != 1 {
+				t.Fatalf("Anthropic received %d requests, want 1", len(requests))
+			}
+			if requests[0].body != test.body {
+				t.Errorf("Anthropic received body %s, want %s", requests[0].body, test.body)
+			}
+		})
+	}
+}
+
+func TestFastRequestSkipsBusyModel(t *testing.T) {
+	anthropic, local := newFakeProvider(t), newFakeProvider(t)
+	local.reply, local.delay = goodTitle, 10*time.Second
+	orca := startFastOrca(t, anthropic, local, 5*time.Second)
+
+	// Keep the local model busy until the end of the test.
+	ctx, cancel := context.WithCancel(t.Context())
+	batch, err := http.NewRequestWithContext(ctx, http.MethodPost, orca+"/v1/messages", strings.NewReader(`{"model":"orca/batch"}`))
+	if err != nil {
+		t.Fatalf("Creating batch request: %v", err)
+	}
+	batchDone := make(chan struct{})
+	go func() {
+		defer close(batchDone)
+		if resp, err := http.DefaultClient.Do(batch); err == nil {
+			resp.Body.Close()
+			t.Error("Batch request finished early, so the local model was not busy")
+		}
+	}()
+	defer func() {
+		cancel()
+		<-batchDone
+	}()
+	for start := time.Now(); len(local.received()) == 0; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("Batch request did not reach the local model")
+		}
+	}
+
+	resp, _ := post(t, orca+"/v1/messages", titleRequest, map[string]string{classHeader: "auxiliary"})
+
+	if got, want := resp.Header.Get(destinationHeader), "anthropic"; got != want {
+		t.Errorf("%s = %q, want %q", destinationHeader, got, want)
+	}
+	if n := len(local.received()); n != 1 {
+		t.Errorf("Ollama received %d requests, want only the batch request", n)
+	}
+}
+
+func TestFastModelIsOffByDefault(t *testing.T) {
+	anthropic, ollama := newFakeProvider(t), newFakeProvider(t)
+	ollama.reply = goodTitle
+	orca := startOrca(t, anthropic.url, ollama.url, true)
+
+	post(t, orca+"/v1/messages", titleRequest, map[string]string{classHeader: "auxiliary"})
+
+	if n := len(anthropic.received()); n != 1 {
+		t.Errorf("Anthropic received %d requests, want 1", n)
+	}
+	if n := len(ollama.received()); n != 0 {
+		t.Errorf("Ollama received %d requests, want 0", n)
+	}
+}

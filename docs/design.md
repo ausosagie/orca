@@ -46,7 +46,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 2. **Classify** the role. First match wins:
    - explicit override (`orca/plan`, `orca/execute`, `orca/fast`, `orca/batch`, or an `X-Orca-Role` header)
    - Claude Code hint headers
-   - requested model: Opus → plan, Sonnet → execute, Haiku → fast
+   - requested model: Opus → plan, others → execute. An app that asks for Haiku gets Haiku, unless its settings later allow a local model instead
    - the app's default role
 3. **Filter** out models that break a hard rule: privacy, tool or vision support, context size, node health, budget, or the role's minimum quality tier.
 4. **Score** the rest by strategy: `economy` (default), `quality`, `fast` or `local`. Economy picks the cheapest option whose predicted wait is under the app's limit (15 s by default for interactive use).

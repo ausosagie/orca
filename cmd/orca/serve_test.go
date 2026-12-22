@@ -13,6 +13,15 @@ func TestServeRejectsLeftoverArguments(t *testing.T) {
 	}
 }
 
+func TestServeRejectsCloudModels(t *testing.T) {
+	for _, flag := range []string{"-batch_model=gemma4:cloud", "-fast_model=gemma4:cloud"} {
+		err := serve([]string{"-port=-1", flag})
+		if err == nil || !strings.Contains(err.Error(), "cloud service") {
+			t.Errorf("serve(%s) = %v, want a cloud service error", flag, err)
+		}
+	}
+}
+
 func TestParseHTTPURL(t *testing.T) {
 	tests := []struct {
 		raw     string
