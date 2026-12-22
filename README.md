@@ -22,7 +22,11 @@ Your scripts ────┘                                  └─> OpenRouter
 
 ## Try it
 
-You need [Go](https://go.dev/dl/) 1.25 or later, and Ollama running with a model. This example uses only the local model, so it costs nothing.
+The [installation guide](docs/install.md) starts from nothing on a Mac. To have an AI assistant do it or walk you through it, paste this into Claude Code or a chat that can open web pages:
+
+> Read https://raw.githubusercontent.com/ausosagie/orca/main/docs/install-with-ai.md and help me set up Orca on my Mac.
+
+If you already have [Go](https://go.dev/dl/) 1.25 or later and Ollama, this uses only a local model, so it costs nothing:
 
 ```sh
 ollama pull llama3.1
@@ -68,6 +72,7 @@ With `orca/auto`, Orca chooses between one local model and one OpenRouter model.
 
 ## Learn more
 
+- [Installing](docs/install.md): setup on a Mac, common problems, updating and removing
 - [Connecting apps](docs/apps.md): setup for Claude Code, OpenClaw and the Antigravity CLI, keys, settings and spending limits
 - [Design](docs/design.md): how Orca works, and the rules it must follow
 - [Findings](docs/findings.md): measurements of local models and apps

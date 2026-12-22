@@ -77,10 +77,12 @@ Orca can pay for Claude models with an Anthropic key, for Gemini models with a G
 
 ```sh
 export OPENROUTER_API_KEY=...
-export ANTHROPIC_API_KEY=...   # optional
-export GEMINI_API_KEY=...      # optional, for apps that use Gemini's API format
+export ANTHROPIC_API_KEY=...
+export GEMINI_API_KEY=...
 orca serve
 ```
+
+Leave out the ones you don't need. The Gemini key is for apps that use Gemini's API format.
 
 Then add the limits, and the OpenRouter models that apps may use, to `orca.yaml`:
 
@@ -113,6 +115,18 @@ claude
 ```
 
 The last setting labels each request, which lets `fast_model` answer the small ones.
+
+For the **VS Code extension**, add the same three settings to VS Code's user `settings.json`, then open a new Claude session:
+
+```json
+"claudeCode.environmentVariables": [
+  { "name": "ANTHROPIC_BASE_URL", "value": "http://127.0.0.1:4141" },
+  { "name": "ANTHROPIC_CUSTOM_HEADERS", "value": "X-Orca-Key: orca_..." },
+  { "name": "CLAUDE_CODE_GATEWAY_HINT_HEADERS", "value": "1" }
+]
+```
+
+If Claude Code signs in with a Claude account, start Orca with `forward_claude_login: true` in `orca.yaml`. Orca passes the sign-in on to Anthropic, and never stores or logs it.
 
 To use an OpenRouter model instead of Claude, send only the Orca key and name the model:
 
