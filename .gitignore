@@ -1,0 +1,14 @@
+# Built binaries
+/orca
+/bin/
+
+# Local settings, keys and data
+orca.yaml
+.env
+*.db
+*.db-*
+
+# Phase 0 request logs
+/spike/logs/
+
+.DS_Store

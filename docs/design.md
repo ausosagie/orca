@@ -1,0 +1,85 @@
+# Orca design
+
+Orca is a self-hosted server that makes many models, on your own devices and in the cloud, look like one. Apps connect as they would to Ollama or Anthropic, and Orca picks the model for each request.
+
+**Status:** Phase 0 (testing the risky assumptions). Results go in `findings.md`.
+
+**Terms:** a *node* is a device offering models. An *app* is anything sending requests. One device can be both.
+
+## Goals
+
+- Work with existing apps, without changes to them.
+- Save money by default, with other strategies available.
+- Serve coding agents (Claude Code first) and background batch jobs.
+- Keep an app's requests on local devices when its key says so.
+- Become easy enough for non-technical people to run.
+
+**Not in v1:** splitting one request across models, running an agent loop, or pooling strangers' devices. A node can read every prompt it runs and could falsify answers, so nodes must be trusted.
+
+## What shaped the design
+
+1. **Reading long prompts is the bottleneck.** On an M4 MacBook Air (32GB), llama3.1 8B took 10 s to read 2K tokens, 48 s for 8K and 120 s for 16K. Coding sessions often pass 40K. Routing therefore uses predicted wait, not just "local is free".
+2. **Claude Code already signals its phase.** Its `opusplan` setting requests Opus in plan mode and Sonnet when executing. Optional gateway hint headers label each request's type. v1 needs no AI classifier.
+3. **LLM APIs are stateless.** Apps resend the whole conversation each time, so Orca can change models between requests. The new model must then read everything again, so switches should be rare.
+
+## Architecture
+
+```
+Apps                     Orca server                         Nodes (dial out to server)
+Claude Code ──/v1/messages──────────┐
+Scripts ──/v1/chat/completions──> identify → classify → filter → score ──> node: Ollama
+                                    │                               ├──> node: Ollama
+                         usage, budgets, decision log               └──> Anthropic / OpenRouter
+```
+
+- **One Go binary:** `orca serve` and `orca node`. A single device can run both.
+- **Nodes dial out over gRPC with TLS** (Phase 2). Nodes need no open ports, and Ollama stays bound to localhost. Apps always use plain HTTP and never see gRPC.
+  - `Connect`: a long-lived control stream for capabilities, heartbeats, load and job announcements.
+  - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
+- **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
+- **No format translation in v1.** Anthropic-format requests go to Ollama or Anthropic. OpenAI-format requests go to Ollama or OpenRouter.
+- **Storage:** `orca.yaml` for settings, SQLite for nodes, app keys, usage and routing decisions.
+
+## How a request is routed
+
+1. **Identify** the app from its Orca key: strategy, local-only flag, budget.
+2. **Classify** the role. First match wins:
+   - explicit override (`orca/plan`, `orca/execute`, `orca/fast`, `orca/batch`, or an `X-Orca-Role` header)
+   - Claude Code hint headers
+   - requested model: Opus → plan, Sonnet → execute, Haiku → fast
+   - the app's default role
+3. **Filter** out models that break a hard rule: privacy, tool or vision support, context size, node health, budget, or the role's minimum quality tier.
+4. **Score** the rest by strategy: `economy` (default), `quality`, `fast` or `local`. Economy picks the cheapest option whose predicted wait is under the app's limit (15 s by default for interactive use).
+5. **Stay put.** A session keeps its model unless the phase changes, the model fails, or the conversation no longer fits.
+6. **Fall back** to another local node, then to cloud within the budget, then return a clear error. This only happens before the first byte is sent.
+
+**Predicted wait** = queue + model load + (prompt tokens − cached tokens) ÷ reading speed at that prompt size. A short benchmark gives the starting values, and real requests keep them current.
+
+## Tools
+
+| Kind | Who runs it | What Orca does |
+|---|---|---|
+| App tools (file edits, shell) | The app | Passes everything through, and routes only to models that support tools. Checks local models' calls against the tool's schema |
+| Provider tools (Anthropic web search) | The provider | Sends the request to that provider. A local-only key gets a clear error |
+| Device tools | The node | Later: one MCP endpoint combining tools from all nodes, enabled per tool and per app key |
+
+## Rules that must hold
+
+- Forward requests to Anthropic byte-for-byte, including unknown headers and fields. Pass `ping` events through.
+- Never edit earlier conversation history. Current Claude models can reject altered history.
+- Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
+- Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
+- Check the runtime's real context size, and never route a prompt that would be cut off.
+- Never send a local-only app's request to the cloud, even when every node is down.
+- Never store or log credentials.
+
+## Build order
+
+| Phase | Outcome |
+|---|---|
+| 0 | Risky assumptions tested with throwaway code in `spike/` |
+| 1 | MVP on one device: both APIs, routing, wait prediction, queue, fallback, budgets, CLI |
+| 2 | Multiple devices over gRPC |
+| 3 | Warm handoffs (the local model reads the conversation in the background before taking over), more strategies and runtimes |
+| 4 | Web UI, network discovery, installers, Ollama's own API |
+| Later | Device tools over MCP, Tailscale access, OpenAI Responses API, AI classifier, job splitting |
