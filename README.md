@@ -1,0 +1,79 @@
+# Orca
+
+Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com)) or in the cloud (Anthropic or [OpenRouter](https://openrouter.ai)).
+
+It works with Claude Code, OpenClaw, and other apps that use the Anthropic or OpenAI chat API and let you change its address.
+
+> **Status:** early development. Orca runs on one device and has only been tested on macOS. Settings may still change.
+
+## What it does
+
+- **Mixes local and cloud models.** Background jobs can use a local model while your main work stays on Claude. A fast local model can also answer Claude Code's small side requests, such as naming a session.
+- **Keeps private work on your device.** Each app gets its own key, and Orca refuses cloud models to apps with a local-only key.
+- **Limits spending.** When Orca pays with its own API keys, it sets aside the most a request could cost before sending it, and refuses any that could go over your monthly limit.
+- **Shows where requests went.** `orca status` lists models, tokens, time and what Orca paid. Orca never saves text from prompts or replies.
+
+```
+Claude Code ─┐                                  ┌─> Ollama, on this device
+OpenClaw ────┼─> Orca (http://127.0.0.1:4141) ──┼─> Anthropic
+Your scripts ┘                                  └─> OpenRouter
+```
+
+## Try it
+
+You need [Go](https://go.dev/dl/) 1.25 or later, and Ollama running with a model. This example uses only the local model, so it costs nothing.
+
+```sh
+ollama pull llama3.1
+go install github.com/ausosagie/orca/cmd/orca@main
+~/go/bin/orca serve
+```
+
+In another terminal:
+
+```sh
+curl http://127.0.0.1:4141/v1/chat/completions -d '{
+  "model": "orca/batch",
+  "messages": [{"role": "user", "content": "Say hello in French."}]
+}'
+~/go/bin/orca status
+```
+
+Next, [connect your apps](docs/apps.md), which also covers app keys, settings and spending limits.
+
+## How requests are routed
+
+| The app asks for | Orca sends it to |
+|---|---|
+| `orca/batch` | Your chosen local model, never the cloud |
+| `claude-...` | Anthropic |
+| `claude-...`, for one of Claude Code's small side requests | A local model if you set one up and it can answer in time, otherwise Anthropic |
+| An OpenRouter model that you allowed | OpenRouter |
+| Anything else | Nowhere: the app gets an error |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `orca serve` | Runs the gateway. Add `-help` to see its settings |
+| `orca keys create\|list\|delete` | Manages the apps' keys |
+| `orca status` | Shows spending and where requests went |
+
+## What's next
+
+Orca already falls back to Claude when a local model can't answer a side request. It can't yet do that for other requests, queue local requests, or choose the best model for most of them. After that come several devices working together, and later a web interface. See the [full plan](docs/design.md#build-order).
+
+## Learn more
+
+- [Connecting apps](docs/apps.md): setup for Claude Code and OpenClaw, keys, settings and spending limits
+- [Design](docs/design.md): how Orca works, and the rules it must follow
+- [Findings](docs/findings.md): measurements of local models and apps
+
+## Development
+
+```sh
+go test ./...                     # uses fake providers, so it costs nothing
+go test -count=1 ./e2e -apps -v   # also uses the real Claude Code, OpenClaw and Ollama
+```
+
+The code follows the [Google Go Style Guide](https://google.github.io/styleguide/go/guide).
