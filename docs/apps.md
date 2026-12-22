@@ -422,5 +422,9 @@ fast_model: liquid/lfm2.5-1.2b
 ```
 
 - Set either `ollama_url` or `lmstudio_url`, not both. Like `ollama_url`, `lmstudio_url` must point to this device.
-- Orca checks the model's loaded context length through LM Studio's native v1 REST API (`/api/v1/models`, `/api/v1/models/load`, `/api/v1/models/unload`, and `/api/v1/chat`), and refuses HTTP redirects.
+- Do not include `/v1` at the end of `lmstudio_url`.
+- `batch_model` is required when `lmstudio_url` is set; Orca does not fall back to Ollama's default model name.
+- Turn off "Require Authentication" in LM Studio's server settings, because Orca can't send an LM Studio token.
+- Local-only keys are refused when using LM Studio, because LM Link can run models on a linked device while the address is still `localhost` and Orca can't confirm that a model stays on this device.
+- Orca checks the model's loaded context length through LM Studio's native v1 REST API (`/api/v1/models`, `/api/v1/models/load`, and `/api/v1/chat`), sends requests to the checked loaded copy's instance ID, leaves already-loaded copies alone when measuring speed, and refuses HTTP redirects.
 - `orca status` counts LM Studio requests as answered on this device.

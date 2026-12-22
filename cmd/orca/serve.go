@@ -96,7 +96,11 @@ func serve(args []string) error {
 		return err
 	}
 	ollamaSet := false
-	flags.Visit(func(f *flag.Flag) { ollamaSet = ollamaSet || f.Name == "ollama_url" })
+	batchSet := false
+	flags.Visit(func(f *flag.Flag) {
+		ollamaSet = ollamaSet || f.Name == "ollama_url"
+		batchSet = batchSet || f.Name == "batch_model"
+	})
 	if *lmstudioURL != "" && ollamaSet {
 		return errors.New("set either -ollama_url or -lmstudio_url, not both")
 	}
@@ -111,6 +115,9 @@ func serve(args []string) error {
 		}
 		if !api.IsThisDevice(lmstudioAddress.Hostname()) {
 			return errors.New("invalid -lmstudio_url: it must be on this device, because local-only apps rely on that")
+		}
+		if !batchSet || *batchModel == "" {
+			return errors.New("set -batch_model (or batch_model in orca.yaml) when using -lmstudio_url")
 		}
 	} else {
 		ollamaAddress, err = parseHTTPURL(*ollamaURL)

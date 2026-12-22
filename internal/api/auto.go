@@ -61,10 +61,10 @@ const (
 // checkAuto decides how a request uses the local model, and says why.
 func (s *Server) checkAuto(ctx context.Context, app keys.App, body []byte) (use localUse, reason string) {
 	tokens := estimatedTokens(body)
-	// Ollama answers this right away, unless something is wrong with it.
+	// The local backend answers this right away, unless something is wrong with it.
 	stateCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	m, err := s.batch.state(stateCtx, s.localRequests.Load() > 0)
+	m, _, err := s.batch.state(stateCtx, s.localRequests.Load() > 0)
 	if err != nil {
 		return localNever, err.Error()
 	}

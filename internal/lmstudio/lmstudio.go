@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,11 +22,20 @@ type Speed struct {
 	LoadTime        time.Duration
 }
 
+// Instance is a loaded copy of a model in LM Studio.
+type Instance struct {
+	ID            string
+	ContextLength int
+}
+
 // Client talks to one LM Studio server through its native v1 REST API. It is
 // safe for concurrent use.
 type Client struct {
 	baseURL *url.URL
 	http    *http.Client
+
+	mu     sync.Mutex
+	models map[string]*sync.Mutex // one load at a time per model name (lowercased)
 }
 
 // New returns a client for the LM Studio server at baseURL. Redirects are
@@ -67,70 +77,108 @@ type loadResponse struct {
 	LoadConfig      instanceConfig `json:"load_config"`
 }
 
-// ContextLength returns how many tokens model can hold with LM Studio's current
-// load settings, loading the model first if it isn't already loaded.
-func (c *Client) ContextLength(ctx context.Context, model string) (int, error) {
-	length, loaded, err := c.LoadedContextLength(ctx, model)
+func (c *Client) modelLock(model string) *sync.Mutex {
+	key := strings.ToLower(model)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.models == nil {
+		c.models = make(map[string]*sync.Mutex)
+	}
+	lock := c.models[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		c.models[key] = lock
+	}
+	return lock
+}
+
+// EnsureLoaded returns a loaded copy of model with LM Studio's current load
+// settings, loading the model first if it isn't already loaded. Concurrent
+// callers for the same model share one load.
+func (c *Client) EnsureLoaded(ctx context.Context, model string) (Instance, error) {
+	inst, loaded, err := c.LoadedInstance(ctx, model)
 	if err != nil {
-		return 0, err
+		return Instance{}, err
 	}
 	if loaded {
-		return length, nil
+		return inst, nil
+	}
+	lock := c.modelLock(model)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Instance{}, err
+	}
+	// Check again in case another caller loaded it while we waited.
+	inst, loaded, err = c.LoadedInstance(ctx, model)
+	if err != nil {
+		return Instance{}, err
+	}
+	if loaded {
+		return inst, nil
 	}
 	resp, err := c.loadModel(ctx, model)
 	if err != nil {
-		return 0, err
+		return Instance{}, err
 	}
-	if resp.LoadConfig.ContextLength > 0 {
-		return resp.LoadConfig.ContextLength, nil
+	if resp.InstanceID != "" && resp.LoadConfig.ContextLength > 0 {
+		return Instance{ID: resp.InstanceID, ContextLength: resp.LoadConfig.ContextLength}, nil
 	}
-	length, loaded, err = c.LoadedContextLength(ctx, model)
+	inst, loaded, err = c.LoadedInstance(ctx, model)
 	if err != nil {
-		return 0, err
+		return Instance{}, err
 	}
 	if !loaded {
-		return 0, fmt.Errorf("model %q did not stay loaded", model)
+		return Instance{}, fmt.Errorf("model %q did not stay loaded", model)
 	}
-	return length, nil
+	return inst, nil
 }
 
-// LoadedContextLength returns how many tokens model can hold as it is loaded
-// now. It reports false if model isn't loaded.
-func (c *Client) LoadedContextLength(ctx context.Context, model string) (length int, ok bool, err error) {
+// LoadedInstance returns the first loaded copy of model and how many tokens it
+// can hold. It reports false if model isn't loaded.
+func (c *Client) LoadedInstance(ctx context.Context, model string) (Instance, bool, error) {
 	instances, err := c.loadedInstances(ctx, model)
 	if err != nil {
-		return 0, false, err
+		return Instance{}, false, err
 	}
 	if len(instances) == 0 {
-		return 0, false, nil
+		return Instance{}, false, nil
 	}
-	length = instances[0].Config.ContextLength
-	if length <= 0 {
-		return 0, false, fmt.Errorf("no context length reported for %q", model)
+	inst := instances[0]
+	if inst.Config.ContextLength <= 0 {
+		return Instance{}, false, fmt.Errorf("no context length reported for %q", model)
 	}
-	return length, true, nil
+	return Instance{ID: inst.ID, ContextLength: inst.Config.ContextLength}, true, nil
 }
 
-// MeasureSpeed times how long model takes to load and to read a short prompt.
-// Models read long prompts more slowly, so TokensPerSecond is optimistic for
-// those.
+// MeasureSpeed times how long model takes to read a short prompt, and to load
+// if it isn't already loaded. Existing copies are left alone so Orca doesn't
+// replace a copy the user loaded with different settings. Models read long
+// prompts more slowly, so TokensPerSecond is optimistic for those.
 func (c *Client) MeasureSpeed(ctx context.Context, model string) (Speed, error) {
+	lock := c.modelLock(model)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Speed{}, err
+	}
+
 	instances, err := c.loadedInstances(ctx, model)
 	if err != nil {
 		return Speed{}, err
 	}
-	for _, inst := range instances {
-		unload := map[string]any{"instance_id": inst.ID}
-		if err := c.call(ctx, http.MethodPost, "/api/v1/models/unload", unload, nil); err != nil {
-			return Speed{}, fmt.Errorf("unload %q: %w", model, err)
+	var target string
+	var loadTime time.Duration
+	if len(instances) > 0 {
+		target = instances[0].ID
+	} else {
+		loaded, err := c.loadModel(ctx, model)
+		if err != nil {
+			return Speed{}, err
 		}
+		target = loaded.InstanceID
+		loadTime = time.Duration(loaded.LoadTimeSeconds * float64(time.Second))
 	}
-
-	loaded, err := c.loadModel(ctx, model)
-	if err != nil {
-		return Speed{}, err
-	}
-	target := loaded.InstanceID
 	if target == "" {
 		target = model
 	}
@@ -155,7 +203,7 @@ func (c *Client) MeasureSpeed(ctx context.Context, model string) (Speed, error) 
 	}
 	return Speed{
 		TokensPerSecond: float64(resp.Stats.InputTokens) / resp.Stats.TimeToFirstTokenSeconds,
-		LoadTime:        time.Duration(loaded.LoadTimeSeconds * float64(time.Second)),
+		LoadTime:        loadTime,
 	}, nil
 }
 
@@ -233,6 +281,16 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s returned %s: %s", path, resp.Status, bytes.TrimSpace(reply))
+	}
+	// LM Studio answers some unknown paths (such as /v1/api/v1/models) with 200
+	// and an error field.
+	var apiErr struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(reply, &apiErr); err == nil {
+		if trimmed := bytes.TrimSpace(apiErr.Error); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			return fmt.Errorf("%s returned error: %s", path, trimmed)
+		}
 	}
 	if out == nil {
 		return nil

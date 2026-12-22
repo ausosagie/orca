@@ -2,11 +2,19 @@ package main
 
 import (
 	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ausosagie/orca/internal/spending"
 )
@@ -73,9 +81,125 @@ func TestServeRejectsLMStudioElsewhere(t *testing.T) {
 }
 
 func TestServeRejectsBothLocalBackends(t *testing.T) {
-	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=http://127.0.0.1:11434", "-lmstudio_url=http://127.0.0.1:1234"})
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=http://127.0.0.1:11434", "-lmstudio_url=http://127.0.0.1:1234", "-batch_model=meta/muse-glimmer-1.5"})
 	if err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Errorf("serve with both -ollama_url and -lmstudio_url = %v, want an error saying not both", err)
+	}
+}
+
+func TestServeRequiresBatchModelWithLMStudio(t *testing.T) {
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-lmstudio_url=http://127.0.0.1:1234"})
+	if err == nil || !strings.Contains(err.Error(), "batch_model") {
+		t.Errorf("serve with -lmstudio_url and no -batch_model = %v, want an error mentioning batch_model", err)
+	}
+}
+
+func TestServeLMStudioFromSettingsFile(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings string
+		wantErr  string
+	}{
+		{
+			name:     "both_addresses_set",
+			settings: "ollama_url: http://127.0.0.1:11434\nlmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			wantErr:  "not both",
+		},
+		{
+			name:     "missing_batch_model",
+			settings: "lmstudio_url: http://127.0.0.1:1234\n",
+			wantErr:  "batch_model",
+		},
+		{
+			name:     "valid_lmstudio_settings",
+			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			wantErr:  "invalid port", // from -port=-1, so validation passed
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(settingsPath(dir), []byte(test.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := serve([]string{"-port=-1", "-config_dir=" + dir})
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("serve with %q = %v, want an error containing %q", test.settings, err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestServeRoutesToLMStudioFromSettingsFile(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"models":[{"key":"meta/muse-glimmer-1.5","loaded_instances":[{"id":"muse-1","config":{"context_length":8192}}]}]}`)
+	})
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`)
+	})
+	lm := httptest.NewServer(mux)
+	t.Cleanup(lm.Close)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	dir := t.TempDir()
+	settings := fmt.Sprintf("port: %d\nlmstudio_url: %s\nbatch_model: meta/muse-glimmer-1.5\n", port, lm.URL)
+	if err := os.WriteFile(settingsPath(dir), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bin := filepath.Join(t.TempDir(), "orca")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+
+	cmd := exec.Command(bin, "serve", "-config_dir="+dir)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start orca: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(base + "/orca/health")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("orca did not become ready in time")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	resp, err := http.Post(base+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"orca/batch","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want %d (body: %s)", resp.StatusCode, http.StatusOK, body)
+	}
+	if got, want := resp.Header.Get("X-Orca-Destination"), "lmstudio/meta/muse-glimmer-1.5"; got != want {
+		t.Errorf("X-Orca-Destination = %q, want %q", got, want)
 	}
 }
 

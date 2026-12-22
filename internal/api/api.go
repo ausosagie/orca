@@ -60,8 +60,8 @@ type Options struct {
 	Keys         *keys.Store
 	Logger       *slog.Logger
 
-	// NoBatchThinking asks Ollama not to let BatchModel think before it answers
-	// requests that don't use tools, whatever the app asks for. Some
+	// NoBatchThinking asks the local backend not to let BatchModel think before
+	// it answers requests that don't use tools, whatever the app asks for. Some
 	// models always think. Otherwise the app or the model decides.
 	NoBatchThinking bool
 
@@ -98,7 +98,7 @@ type Options struct {
 	// or logged.
 	ForwardClaudeLogin bool
 
-	// FastModel is an Ollama model that answers Claude Code's side requests,
+	// FastModel is a local model that answers Claude Code's side requests,
 	// such as naming a session, when it can do so within MaxWait. Claude answers
 	// the rest. If FastModel is empty or MaxWait is zero, Claude answers them all.
 	// MaxWait also limits when orca/auto chooses BatchModel.
@@ -109,19 +109,19 @@ type Options struct {
 // Server is an http.Handler that routes requests to models. It is safe for
 // concurrent use.
 type Server struct {
-	mux          *http.ServeMux
+	mux           *http.ServeMux
 	anthropic     *httputil.ReverseProxy
 	local         *httputil.ReverseProxy
 	localBackend  localBackend
 	localProvider string // "ollama" or "lmstudio"
 	batchModel    string
-	noThinking   bool // applies to batchModel, for requests that don't use tools
-	keys         *keys.Store
-	anthropicURL *url.URL
-	anthropicKey string
-	forwardLogin bool
-	logger       *slog.Logger
-	usage        *usage.Log // nil if nothing is recorded
+	noThinking    bool // applies to batchModel, for requests that don't use tools
+	keys          *keys.Store
+	anthropicURL  *url.URL
+	anthropicKey  string
+	forwardLogin  bool
+	logger        *slog.Logger
+	usage         *usage.Log // nil if nothing is recorded
 
 	openRouterModels []string
 	openRouterURL    *url.URL
@@ -419,14 +419,19 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 // sendToLocal sends a request to the batch model, after checking that the
 // whole prompt fits. Local runtimes can otherwise cut it short without saying so.
 func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequest) {
+	if s.localProvider == "lmstudio" && !req.app.AllowCloud {
+		s.logger.Warn("Refused a local model on LM Studio", "app", req.app.Name, "model", s.batchModel, "reason", "LM Studio may run models on another device")
+		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only and LM Studio cannot confirm that %q runs on this device", req.app.Name, s.batchModel))
+		return
+	}
 	s.localRequests.Add(1)
 	defer s.localRequests.Add(-1)
-	// Measuring unloads the model, so wait for it to end. It can't start again
-	// while this request counts.
+	// Measuring unloads the model on Ollama, so wait for it to end. It can't
+	// start again while this request counts.
 	s.measuring.RLock()
 	s.measuring.RUnlock()
 
-	contextTokens, err := s.localBackend.ContextLength(r.Context(), s.batchModel)
+	info, err := s.localBackend.ContextLength(r.Context(), s.batchModel)
 	if r.Context().Err() != nil {
 		return // the app disconnected, so nobody is waiting for a reply
 	}
@@ -440,19 +445,23 @@ func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequ
 		return
 	}
 	promptTokens := estimatedTokens(req.body)
-	maxTokens := router.LocalModel{ContextTokens: contextTokens}.MaxPromptTokens()
+	maxTokens := router.LocalModel{ContextTokens: info.contextTokens}.MaxPromptTokens()
 	if promptTokens > maxTokens {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("prompt is too long: about %d tokens > %d maximum", promptTokens, maxTokens))
 		return
 	}
 
-	body, err := withModel(req.body, s.batchModel)
+	target := s.batchModel
+	if info.id != "" {
+		target = info.id
+	}
+	body, err := withModel(req.body, target)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.translated {
-		body, err = withOutputLimit(body, contextTokens-promptTokens)
+		body, err = withOutputLimit(body, info.contextTokens-promptTokens)
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error())
 			return

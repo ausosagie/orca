@@ -23,22 +23,38 @@ type localSpeed struct {
 	loadTime        time.Duration
 }
 
+type localModelInfo struct {
+	id            string // instance ID to send, or "" to use the configured model name
+	contextTokens int
+}
+
 type localBackend interface {
-	ContextLength(ctx context.Context, model string) (int, error)
-	LoadedContextLength(ctx context.Context, model string) (int, bool, error)
+	ContextLength(ctx context.Context, model string) (localModelInfo, error)
+	LoadedContextLength(ctx context.Context, model string) (localModelInfo, bool, error)
 	MeasureSpeed(ctx context.Context, model string) (localSpeed, error)
+	// reloadsOnContextChange reports whether the runtime reloads an already-loaded
+	// model when another app loaded it with a different context length.
+	reloadsOnContextChange() bool
 }
 
 type ollamaBackend struct {
 	client *ollama.Client
 }
 
-func (b ollamaBackend) ContextLength(ctx context.Context, model string) (int, error) {
-	return b.client.ContextLength(ctx, model)
+func (b ollamaBackend) ContextLength(ctx context.Context, model string) (localModelInfo, error) {
+	length, err := b.client.ContextLength(ctx, model)
+	if err != nil {
+		return localModelInfo{}, err
+	}
+	return localModelInfo{contextTokens: length}, nil
 }
 
-func (b ollamaBackend) LoadedContextLength(ctx context.Context, model string) (int, bool, error) {
-	return b.client.LoadedContextLength(ctx, model)
+func (b ollamaBackend) LoadedContextLength(ctx context.Context, model string) (localModelInfo, bool, error) {
+	length, ok, err := b.client.LoadedContextLength(ctx, model)
+	if err != nil || !ok {
+		return localModelInfo{}, ok, err
+	}
+	return localModelInfo{contextTokens: length}, true, nil
 }
 
 func (b ollamaBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
@@ -49,16 +65,26 @@ func (b ollamaBackend) MeasureSpeed(ctx context.Context, model string) (localSpe
 	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime}, nil
 }
 
+func (b ollamaBackend) reloadsOnContextChange() bool { return true }
+
 type lmstudioBackend struct {
 	client *lmstudio.Client
 }
 
-func (b lmstudioBackend) ContextLength(ctx context.Context, model string) (int, error) {
-	return b.client.ContextLength(ctx, model)
+func (b lmstudioBackend) ContextLength(ctx context.Context, model string) (localModelInfo, error) {
+	inst, err := b.client.EnsureLoaded(ctx, model)
+	if err != nil {
+		return localModelInfo{}, err
+	}
+	return localModelInfo{id: inst.ID, contextTokens: inst.ContextLength}, nil
 }
 
-func (b lmstudioBackend) LoadedContextLength(ctx context.Context, model string) (int, bool, error) {
-	return b.client.LoadedContextLength(ctx, model)
+func (b lmstudioBackend) LoadedContextLength(ctx context.Context, model string) (localModelInfo, bool, error) {
+	inst, ok, err := b.client.LoadedInstance(ctx, model)
+	if err != nil || !ok {
+		return localModelInfo{}, ok, err
+	}
+	return localModelInfo{id: inst.ID, contextTokens: inst.ContextLength}, true, nil
 }
 
 func (b lmstudioBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
@@ -68,6 +94,8 @@ func (b lmstudioBackend) MeasureSpeed(ctx context.Context, model string) (localS
 	}
 	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime}, nil
 }
+
+func (b lmstudioBackend) reloadsOnContextChange() bool { return false }
 
 // fastModel is a local model that answers small side requests, with Claude as
 // the backup.
@@ -102,9 +130,9 @@ const measureRetryDelay = 5 * time.Minute
 // the model isn't used.
 func (l *localModel) measure(ctx context.Context) error {
 	speed, err := l.backend.MeasureSpeed(ctx, l.name)
-	var contextTokens int
+	var info localModelInfo
 	if err == nil {
-		contextTokens, err = l.backend.ContextLength(ctx, l.name)
+		info, err = l.backend.ContextLength(ctx, l.name)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -113,14 +141,15 @@ func (l *localModel) measure(ctx context.Context) error {
 		return err
 	}
 	l.speed = speed
-	l.contextTokens = contextTokens
+	l.contextTokens = info.contextTokens
 	return nil
 }
 
-// state returns what is known about the model right now.
-func (l *localModel) state(ctx context.Context, busy bool) (router.LocalModel, error) {
+// state returns what is known about the model right now and, if the backend
+// tracks loaded copies, the instance ID that was checked.
+func (l *localModel) state(ctx context.Context, busy bool) (m router.LocalModel, target string, err error) {
 	l.mu.Lock()
-	m := router.LocalModel{
+	m = router.LocalModel{
 		ContextTokens:   l.contextTokens,
 		TokensPerSecond: l.speed.tokensPerSecond,
 		LoadTime:        l.speed.loadTime,
@@ -128,16 +157,21 @@ func (l *localModel) state(ctx context.Context, busy bool) (router.LocalModel, e
 	}
 	l.mu.Unlock()
 
-	contextTokens, loaded, err := l.backend.LoadedContextLength(ctx, l.name)
+	info, loaded, err := l.backend.LoadedContextLength(ctx, l.name)
 	if err != nil {
-		return router.LocalModel{}, err
+		return router.LocalModel{}, "", err
 	}
-	// If another app loaded the model with a different context, Ollama reloads it
-	// for Orca's request.
-	if loaded && contextTokens == m.ContextTokens {
-		m.LoadTime = 0
+	if loaded {
+		target = info.id
+		if info.contextTokens == m.ContextTokens {
+			m.LoadTime = 0
+		} else if !l.backend.reloadsOnContextChange() {
+			// LM Studio keeps the loaded copy instead of reloading it for Orca.
+			m.ContextTokens = info.contextTokens
+			m.LoadTime = 0
+		}
 	}
-	return m, nil
+	return m, target, nil
 }
 
 // localClient reports a redirect as a failure instead of following it, because the
@@ -160,15 +194,17 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 	ctx, cancel := context.WithTimeout(ctx, f.maxWait)
 	defer cancel()
 
-	m, err := f.state(ctx, busy)
+	m, target, err := f.state(ctx, busy)
 	if err != nil {
 		return nil, err
 	}
 	if err := m.CheckFast(req, f.maxWait); err != nil {
 		return nil, err
 	}
-
-	localBody, err := withModel(body, f.name)
+	if target == "" {
+		target = f.name
+	}
+	localBody, err := withModel(body, target)
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +235,8 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 }
 
 // check returns an error if the reply is incomplete, or isn't in the format
-// that the request asks for. Ollama accepts a request for a format but doesn't
-// enforce it.
+// that the request asks for. Local runtimes can accept a request for a format
+// without enforcing it.
 func (lr *localReply) check(request []byte) error {
 	parse := parseMessage
 	if strings.HasPrefix(lr.contentType, "text/event-stream") {
