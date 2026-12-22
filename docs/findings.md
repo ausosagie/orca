@@ -113,6 +113,23 @@ Added during Phase 1, on 2026-12-22, with `agy` 1.6.2. Orca translated between G
 - **`agy` accepts other model names** in `customModelsConfig`, including ones with `/` and `:` in them.
 - **`agy` sends a tool's result as if the model had said it**, with `role: "model"`. Anthropic's format needs it in a user message.
 
+### Planning with another model
+
+The same `agy` in plan mode, with `plan_model: gemini-4-hydrogen`. The task was a small change to a Python file. One try, with Google and OpenRouter themselves.
+
+| Step | Model | Time | Requests | Prompt tokens | Cached | Cost |
+|---|---|---|---|---|---|---|
+| Plan | `gemini-4-hydrogen`, high thinking | 41 s | 3 | 42.2K | 11.2K | $0.08 |
+| Carry it out | `nvidia/nemotron-3.5-super-vl:free` | 24 s | 4 | 65.5K | 39.0K | $0.00 |
+
+The change was correct. Planning again afterwards, in the same conversation, also worked, so Google accepted the free model's tool calls in the history. The costs are Orca's own count.
+
+- **`agy` starts the user's message with `/plan` in plan mode**, in every request until the user's next message. Approving a plan sends `[Approved] plan.md`, rejecting it `[Rejected] plan.md`, and commenting `[plan.md]` with the comments below. None of these has `/plan`, not even in plan mode.
+- **A script that the model writes can start agents, whose prompts look like the user's.** They can even start with `/plan`. Only these agents have a tool called `finish`, which is how Orca tells them apart.
+- **Plan mode doesn't take away the editing tools.** A model that ignores its instructions can still change files, unless `agy` asks for permission first.
+- **`agy` gives another model's tool calls a placeholder signature**, which Google accepts instead of its own.
+- **`agy`'s own pair of models, Orchestrator, isn't offered with an API key.**
+
 ## What this means for Phase 1
 
 - **Route by request class first.** `auxiliary` requests are the first candidates for local models.

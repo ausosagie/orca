@@ -22,10 +22,18 @@ const geminiKeyHeader = "X-Goog-Api-Key"
 // credentials for another provider, or turn on features that cost more.
 var geminiHeaders = []string{"Accept", "User-Agent", "X-Goog-Api-Client"}
 
+// geminiRequest is a request from an app in Gemini's format.
+type geminiRequest struct {
+	app       keys.App
+	body      []byte
+	requested string // the model that the app asked for
+	method    string // the end of the address, such as "generateContent"
+}
+
+func (r geminiRequest) isStream() bool { return r.method == "streamGenerateContent" }
+
 // serveGemini handles requests in Gemini's format, which name the model and the
 // method in the address. Models that don't accept this format get a translation.
-// Orca pays for the others, and forwards the body unchanged except for
-// sessionField.
 func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.App) {
 	call := r.PathValue("call")
 	// The model's name can have a colon too, as in "z-ai/glm-5.3:free".
@@ -33,11 +41,9 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 	if i := strings.LastIndex(call, ":"); i >= 0 {
 		model, method = call[:i], call[i+1:]
 	}
-	var query string
 	switch method {
 	case "generateContent":
 	case "streamGenerateContent":
-		query = "alt=sse"
 		if r.URL.Query().Get("alt") != "sse" {
 			writeError(w, r, http.StatusBadRequest, "streaming is only available with alt=sse in the address")
 			return
@@ -46,10 +52,31 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 		writeError(w, r, http.StatusNotFound, fmt.Sprintf("method %q is not available, only generateContent and streamGenerateContent are", method))
 		return
 	}
-	if model == router.BatchModel || model == router.AutoModel || slices.Contains(s.openRouterModels, model) {
-		s.serveTranslated(w, r, app, model, method == "streamGenerateContent")
+	body, err := readBody(r)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	req := geminiRequest{app: app, body: body, requested: model, method: method}
+	switch {
+	case model == router.BatchModel:
+		s.serveTranslated(w, r, req, s.sendToOllama)
+	case model == router.AutoModel && s.canPlan(app) && isPlanning(body):
+		s.servePlan(w, r, req)
+	case model == router.AutoModel:
+		s.serveTranslated(w, r, req, s.serveAuto)
+	case slices.Contains(s.openRouterModels, model):
+		s.serveTranslated(w, r, req, func(w http.ResponseWriter, r *http.Request, translated appRequest) {
+			s.sendToOpenRouter(w, r, translated, model)
+		})
+	default:
+		s.sendToGemini(w, r, req, model)
+	}
+}
+
+// sendToGemini sends a request to one of Google's models, which Orca pays for. It
+// forwards the body unchanged except for sessionField.
+func (s *Server) sendToGemini(w http.ResponseWriter, r *http.Request, req geminiRequest, model string) {
 	// This comes first because the model's name could be any text until then, and
 	// the next checks log it.
 	gemini, ok := prices.GeminiModel(model)
@@ -57,11 +84,11 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 		writeError(w, r, http.StatusForbidden, fmt.Sprintf("Orca doesn't know the price of %q, so it can't pay for it within a spending limit, other available models: %s", model, s.availableModels(router.AutoModel, router.BatchModel)))
 		return
 	}
-	if !app.AllowCloud {
-		s.refuseCloud(w, r, app, model)
+	if !req.app.AllowCloud {
+		s.refuseCloud(w, r, req.app, model)
 		return
 	}
-	if app.Name == "" {
+	if req.app.Name == "" {
 		writeError(w, r, http.StatusForbidden, "Gemini models need an Orca key, create one with: orca keys create <app name>")
 		return
 	}
@@ -72,24 +99,21 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 	if !s.checkCanPay(w, r) {
 		return
 	}
-	body, err := readBody(r)
-	if err != nil {
-		writeError(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	size, err := checkGeminiRequest(body)
+	size, err := checkGeminiRequest(req.body)
 	if err != nil {
 		// The reason can quote the prompt, so only the app gets it.
-		s.logger.Warn("Refused a request that could add to the cost or isn't valid", "app", app.Name, "model", model)
+		s.logger.Warn("Refused a request that could add to the cost or isn't valid", "app", req.app.Name, "model", model)
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	body, err = withoutSession(body)
+	body, err := withoutSession(req.body)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	setBody(r, body)
+	// The app may have asked for another name.
+	r.URL.Path, r.URL.RawPath = "/v1beta/models/"+model+":"+req.method, ""
 
 	proxy := s.newProxy(s.geminiURL, "gemini/"+model)
 	rewrite := proxy.Rewrite
@@ -98,11 +122,14 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 		pr.Out.Header = pickHeaders(pr.Out.Header, geminiHeaders)
 		pr.Out.Header.Set(geminiKeyHeader, s.geminiKey)
 		pr.Out.Header.Set("Content-Type", "application/json") // the only format that Orca checks
-		pr.Out.URL.RawQuery = query                           // the app's own could hold a credential
+		pr.Out.URL.RawQuery = ""                              // it could hold a credential too
+		if req.isStream() {
+			pr.Out.URL.RawQuery = "alt=sse"
+		}
 	}
 	s.sendPaid(w, r, proxy, paidRequest{
-		app:       app.Name,
-		requested: model,
+		app:       req.app.Name,
+		requested: req.requested,
 		provider:  "gemini",
 		model:     model,
 		highest:   gemini.Rates().Highest(size.input, size.output),
@@ -112,23 +139,18 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 
 // serveTranslated handles a request in Gemini's format for a model that doesn't
 // accept it. From here on, it is like any other request in Anthropic's format, so
-// the same checks apply.
-func (s *Server) serveTranslated(w http.ResponseWriter, r *http.Request, app keys.App, model string, stream bool) {
-	body, err := readBody(r)
-	if err != nil {
-		writeError(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
+// the same checks apply. send passes the translation on, and gets the reply.
+func (s *Server) serveTranslated(w http.ResponseWriter, r *http.Request, req geminiRequest, send func(http.ResponseWriter, *http.Request, appRequest)) {
 	var translated *translate.Gemini
 	// Later checks can't find a repeated field, because the translation has only the
 	// last one.
-	err = checkUniqueFields(json.NewDecoder(bytes.NewReader(body)))
+	err := checkUniqueFields(json.NewDecoder(bytes.NewReader(req.body)))
 	if err == nil {
-		translated, err = translate.FromGemini(body, model, stream)
+		translated, err = translate.FromGemini(req.body, req.requested, req.isStream())
 	}
 	if err != nil {
 		// The reason can quote the prompt, so only the app gets it.
-		s.logger.Warn("Refused a request that can't be translated", "app", app.Name, "model", model)
+		s.logger.Warn("Refused a request that can't be translated", "app", req.app.Name, "model", req.requested)
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -141,18 +163,10 @@ func (s *Server) serveTranslated(w http.ResponseWriter, r *http.Request, app key
 	setBody(out, translated.Body)
 
 	reply := translated.Reply(w)
-	req := appRequest{app: app, body: translated.Body, requested: model, translated: true}
-	switch model {
-	case router.BatchModel:
-		s.sendToOllama(reply, out, req)
-	case router.AutoModel:
-		s.serveAuto(reply, out, req)
-	default:
-		s.sendToOpenRouter(reply, out, req, model)
-	}
+	send(reply, out, appRequest{app: req.app, body: translated.Body, requested: req.requested, translated: true})
 	// This isn't deferred, because after a panic the reply is already cut off.
 	if err := reply.Finish(); err != nil {
-		s.logger.Warn("Reply was cut off", "app", app.Name, "model", model)
+		s.logger.Warn("Reply was cut off", "app", req.app.Name, "model", req.requested)
 		panic(http.ErrAbortHandler) // breaks the connection, so that the app notices
 	}
 }

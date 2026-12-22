@@ -34,8 +34,10 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 4. The request goes to one of these:
    - `sendToAnthropic`: byte for byte, with the app's own credential, or paid for with Orca's key
    - `sendToOllama`: only if the whole prompt fits, because Ollama cuts long prompts without saying so
+   - `sendToGemini`: paid for by Orca, and only in Gemini's format
    - `sendToOpenRouter`: paid for by Orca, and only for models that the user allowed
-   - `serveAuto` (`auto.go`): chooses between the last two, and tries the other one if the first fails before replying
+   - `serveAuto` (`auto.go`): chooses between Ollama and OpenRouter, and tries the other one if the first fails before replying
+   - `servePlan` (`plan.go`): the same, but tries `plan_model` first while the Antigravity CLI plans
 5. `meter.go` reads the reply as it passes, to record tokens (`internal/usage`) and the real cost.
 
 **Paid requests** go through `sendPaid` in `paid.go`. It first reserves the highest possible cost in `internal/spending`, then corrects it from the reply. `paidcheck.go` and `geminicheck.go` list the request fields that are known not to add cost, and refuse all others. When an app starts sending a new field, add it there only if it can't raise the price.

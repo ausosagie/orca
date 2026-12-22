@@ -404,3 +404,40 @@ func TestTranslation(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanModel(t *testing.T) {
+	t.Parallel()
+	google, cloud, local := startFakeProvider(t), startFakeProvider(t), startFakeProvider(t)
+	env := []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}
+	flags := []string{"-gemini_url=" + google.url, "-openrouter_url=" + cloud.url, "-openrouter_models=fake/model", "-ollama_url=" + local.url, "-batch_model=fake:latest", "-max_wait=0s"}
+	orca := startOrcaWithSettings(t, "plan_model: gemini-4-hydrogen\nmonthly_limit: 5\n", env, flags...)
+	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
+
+	for _, test := range []struct {
+		name, key, text                  string
+		wantGoogle, wantCloud, wantLocal int // requests received so far
+	}{
+		{name: "plan", key: open, text: "/plan Add a cache.", wantGoogle: 1},
+		{name: "work", key: open, text: "Add a cache.", wantGoogle: 1, wantCloud: 1},
+		{name: "local_only", key: private, text: "/plan Add a cache.", wantGoogle: 1, wantCloud: 1, wantLocal: 1},
+	} {
+		body := `{"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\n` + test.text + `\n</USER_REQUEST>"}]}],"generationConfig":{"maxOutputTokens":65536}}`
+		status, reply := post(t, orca.address+"/v1beta/models/orca/auto:streamGenerateContent?alt=sse", map[string]string{"X-Goog-Api-Key": test.key}, body)
+		if status != http.StatusOK || !strings.Contains(reply, `"text":"OK"`) {
+			t.Errorf("%s: reply = %d %s, want OK", test.name, status, reply)
+		}
+		if gotGoogle, gotCloud, gotLocal := len(google.received()), len(cloud.received()), len(local.received()); gotGoogle != test.wantGoogle || gotCloud != test.wantCloud || gotLocal != test.wantLocal {
+			t.Errorf("%s: Google, OpenRouter and Ollama received %d, %d and %d requests so far, want %d, %d and %d",
+				test.name, gotGoogle, gotCloud, gotLocal, test.wantGoogle, test.wantCloud, test.wantLocal)
+		}
+	}
+
+	off := startOrcaWithSettings(t, "plan_model: gemini-4-hydrogen\n", []string{"OPENROUTER_API_KEY=provider-key"}, flags...)
+	const want = "plan_model is off, it needs GEMINI_API_KEY and monthly_limit"
+	// The warning can come just after the address that startOrca waits for.
+	for start := time.Now(); !strings.Contains(off.log.String(), want); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("Without a Gemini key and a limit, orca's log has no %q:\n%s", want, off.log)
+		}
+	}
+}

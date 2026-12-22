@@ -57,7 +57,9 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 
 ### Built so far
 
-`orca/auto` chooses between the batch model and one OpenRouter model, by privacy, prompt size, predicted wait and whether the local model is busy. A conversation keeps its model, and the other model is the fallback. Roles, strategies and Claude aren't part of that choice yet.
+`orca/auto` chooses between the batch model and one OpenRouter model, by privacy, prompt size, predicted wait and whether the local model is busy. A conversation keeps its model, and the other model is the fallback. Roles, strategies and Claude aren't part of that choice yet, with one exception.
+
+**Planning in the Antigravity CLI** can have its own model, `plan_model`. Orca recognizes it by the `/plan` that `agy` puts before the user's message, so it needs no memory of the phase. All requests that belong to one message go the same way, and a comment on a plan goes the same way as the plan. Approving a plan starts a new message, so the model changes there. Agents that a script in `agy` starts can't ask for a plan: a model may have written their prompts, and the plan model can cost money. If the plan model fails before it replies, `orca/auto` makes its usual choice.
 
 ### Translating between API formats
 

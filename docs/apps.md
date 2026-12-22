@@ -43,7 +43,9 @@ An app that asks for `orca/auto`, in either API format, leaves the choice to Orc
 
 | Situation | Orca uses |
 |---|---|
-| The app has a local-only key or no Orca key, or OpenRouter isn't set up | The local model, always |
+| The app has a local-only key or no Orca key | The local model, always |
+| The Antigravity CLI is making a plan, and you set a [`plan_model`](#a-stronger-model-for-plans) | That model |
+| OpenRouter isn't set up | The local model |
 | The local model can start answering within `max_wait` | The local model |
 | The prompt is too long for it, it would take too long, or it is busy | OpenRouter |
 | The chosen model fails before it starts to answer | The other one, if the prompt fits |
@@ -144,7 +146,7 @@ Models differ in how well they use Claude Code's tools. See [what was tested](fi
 
 ## Antigravity CLI
 
-The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app has no setting for another address. Tested with `agy` 1.6.2 and a fake Gemini server, not with Google itself.
+The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app has no setting for another address. Tested with `agy` 1.6.2. Only Gemini 4 Hydrogen was tested with Google itself, the others with a fake server.
 
 1. Start Orca with Google's key in `GEMINI_API_KEY`, and set a [spending limit](#paid-models-and-spending-limits).
 2. Create a key with `orca keys create antigravity`.
@@ -181,6 +183,7 @@ The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app 
         "label": "Orca auto",
         "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
         "maxTokens": 100000,
+        "thinkingLevel": "high",
         "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
         "modelFeatures": { "supportsToolCalls": true, "supportsThinking": true }
       }
@@ -194,10 +197,36 @@ For another model, copy the `orca-auto` part, change its three names, and put th
 - **`maxTokens` is the model's context size.** `agy` uses it to decide when to shorten a conversation, so set it to what the smallest model you use can hold.
 - **`agy` starts with a prompt of about 10,000 tokens and 15 tools.** That is slow on most local models. See the [measurements](findings.md#antigravity-cli-with-other-models).
 - **One task takes several requests**, which matters for free models with a daily limit.
-- **Start a new conversation when you change between a Gemini model and another one.** Google can refuse a conversation that another model took part in.
+- **You can change models in the middle of a conversation**, also between a Gemini model and another one. Change between messages, not while `agy` is working.
 - **Orca refuses what it can't translate**, such as PDFs and web search, instead of leaving it out.
 - **Ollama ignores two settings:** a required reply format, and a rule that the model must or must not use a tool. A local model can still follow the prompt.
 - **Claude models aren't available in `agy`.**
+
+### A stronger model for plans
+
+With `orca/auto`, `agy` can plan with one model and do the work with another. Name the first one in `orca.yaml`, and restart Orca:
+
+```yaml
+plan_model: gemini-4-hydrogen
+```
+
+It can be a Gemini model, or one of your `openrouter_models`, including a free one. A Gemini model needs `GEMINI_API_KEY`, and both kinds need a [spending limit](#paid-models-and-spending-limits). Then choose `orca-auto` in `agy`:
+
+| What you do in `agy` | Model |
+|---|---|
+| Type in plan mode (Shift+Tab), or start a message with `/plan` | `plan_model` |
+| Comment on the plan in `/artifact`, or reject it | `plan_model` |
+| Approve the plan, or type outside plan mode | The usual choice of `orca/auto` |
+
+- **Every plan uses it**, also a simple one. For small changes, don't use plan mode.
+- **A small plan cost about $0.08** with Hydrogen, in 3 requests. Orca sets aside about $0.60 while each one runs.
+- **If the plan model fails or would pass a spending limit, `orca/auto` makes its usual choice.** The plan can then come from a weaker model. `orca status` and Orca's log show which one answered.
+- **Plans go to the cloud, even if the local model could make them.** An app with a local-only key still uses only the local model.
+- **`"thinkingLevel"` in `agy`'s settings applies to Gemini plan models.** Other models decide for themselves how much to think.
+- **Comment on a plan before you type anything outside plan mode.** Orca takes such a message as the end of planning, so later comments go to the usual choice.
+- **Only you can ask for a plan.** Agents that `agy` starts by itself use the usual choice.
+- **It only works in `agy`.** Claude Code has its own setting for this, `opusplan`.
+- **An update of `agy` could stop it from working**, because Orca recognizes plans by how `agy` writes them down. Plans would then use the usual choice.
 
 ## Antigravity SDK
 

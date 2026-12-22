@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/ausosagie/orca/internal/config"
 	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
+	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/spending"
 	"github.com/ausosagie/orca/internal/usage"
 )
@@ -37,6 +39,7 @@ func serve(args []string) error {
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
 	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas; orca/auto uses the first (default: none)")
 	geminiURL := flags.String("gemini_url", "https://generativelanguage.googleapis.com", "Gemini API address")
+	planModel := flags.String("plan_model", "", "model that orca/auto uses while the Antigravity CLI plans, a Gemini model or one of openrouter_models (default: the usual choice)")
 	monthlyLimit := flags.Float64(limitFlag, 0, "most that Orca's own API keys may spend in a month (UTC), in US dollars (default: nothing)")
 	monthlyLimitPerApp := flags.Float64(appLimitFlag, 0, "most that each app may spend of "+limitFlag+" (default: all of it)")
 	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for a local model before a cloud model answers instead")
@@ -83,6 +86,9 @@ func serve(args []string) error {
 	cloudModels, err := parseOpenRouterModels(*openRouterModels)
 	if err != nil {
 		return fmt.Errorf("invalid -openrouter_models: %w", err)
+	}
+	if err := checkPlanModel(*planModel, cloudModels); err != nil {
+		return err
 	}
 	limits, err := spendingLimits(flags, *monthlyLimit, *monthlyLimitPerApp)
 	if err != nil {
@@ -145,6 +151,7 @@ func serve(args []string) error {
 		OpenRouterKey:      openRouterKey,
 		GeminiURL:          geminiAddress,
 		GeminiKey:          geminiKey,
+		PlanModel:          *planModel,
 		Ledger:             ledger,
 		Usage:              usage.NewLog(usageDir(*configDir)),
 		Logger:             logger,
@@ -177,6 +184,9 @@ func serve(args []string) error {
 	}
 	if geminiKey != "" && ledger == nil {
 		logger.Warn("Gemini is off, it needs " + limitFlag)
+	}
+	if needs := planModelNeeds(*planModel, geminiKey, openRouterKey, ledger != nil); needs != "" {
+		logger.Warn("plan_model is off, it needs "+needs, "plan_model", *planModel)
 	}
 	if ledger != nil {
 		logger.Info("Orca's own API keys have a spending limit", limitFlag, limits.Total, appLimitFlag, limits.PerApp, "openrouter_models", cloudModels)
@@ -253,6 +263,35 @@ func parseOpenRouterModels(list string) ([]string, error) {
 		models = append(models, name)
 	}
 	return models, nil
+}
+
+// checkPlanModel returns an error if Orca can't use model for planning. Checking
+// this at the start keeps a mistyped name from being ignored.
+func checkPlanModel(model string, openRouterModels []string) error {
+	if _, ok := prices.GeminiModel(model); ok || model == "" || slices.Contains(openRouterModels, model) {
+		return nil
+	}
+	return fmt.Errorf("invalid -plan_model: %q must be one of openrouter_models, or a Gemini model that Orca knows the price of, such as gemini-4-hydrogen", model)
+}
+
+// planModelNeeds returns what is missing before Orca can use model for planning, or
+// "" if nothing is.
+func planModelNeeds(model, geminiKey, openRouterKey string, hasLimit bool) string {
+	if model == "" {
+		return ""
+	}
+	variable, key := "OPENROUTER_API_KEY", openRouterKey
+	if _, ok := prices.GeminiModel(model); ok {
+		variable, key = "GEMINI_API_KEY", geminiKey
+	}
+	var needs []string
+	if key == "" {
+		needs = append(needs, variable)
+	}
+	if !hasLimit {
+		needs = append(needs, limitFlag)
+	}
+	return strings.Join(needs, " and ")
 }
 
 // Prefixes of the providers' API keys. Google also has keys that start

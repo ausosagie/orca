@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,10 +31,16 @@ func requireApp(t *testing.T, name string) {
 // That keeps the test away from the user's settings, sign-ins and history.
 func runApp(t *testing.T, env []string, name string, args ...string) (output string, err error) {
 	t.Helper()
+	return runAppIn(t, t.TempDir(), env, name, args...)
+}
+
+// runAppIn is like runApp, in a folder of the test's choice.
+func runAppIn(t *testing.T, dir string, env []string, name string, args ...string) (output string, err error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = t.TempDir()
+	cmd.Dir = dir
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
@@ -171,27 +178,7 @@ func TestAntigravityCLIWithOpenRouter(t *testing.T) {
 	if err := os.WriteFile(note, []byte("The secret word is plum."), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args, err := json.Marshal(map[string]string{"Path": note})
-	if err != nil {
-		t.Fatal(err)
-	}
-	partial, err := json.Marshal(string(args))
-	if err != nil {
-		t.Fatal(err)
-	}
-	call := `data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}}
-
-data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}
-
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + string(partial) + `}}
-
-data: {"type":"content_block_stop","index":0}
-
-data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1,"cost":0.01}}
-
-data: {"type":"message_stop"}
-
-`
+	call := toolCallStream(t, "read_file", map[string]string{"Path": note})
 	cloud := startFakeProvider(t)
 	cloud.reply = func(body string) string {
 		if strings.Contains(body, `"tool_result"`) {
@@ -233,6 +220,132 @@ data: {"type":"message_stop"}
 	if got := cloud.orcaKeyHeaders(); len(got) > 0 {
 		t.Errorf("OpenRouter received Orca keys in headers %q, want none", got)
 	}
+}
+
+// The Antigravity CLI doesn't label planning requests, so this shows whether it still
+// writes them in the way that Orca looks for.
+func TestAntigravityCLIPlans(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "agy")
+	google, cloud := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}, "-gemini_url="+google.url, "-plan_model=gemini-4-hydrogen",
+		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+cloud.url, "-batch_model=fake:latest", "-max_wait=0s")
+	key := orca.createKey(t, "antigravity")
+	home := newOrcaAutoHome(t)
+	for _, step := range []struct {
+		name                  string
+		args                  []string
+		wantGoogle, wantCloud int // requests received so far
+	}{
+		{name: "plan", args: []string{"--mode", "plan", "-p", "Add a cache."}, wantGoogle: 1},
+		{name: "work", args: []string{"--continue", "-p", "Go ahead."}, wantGoogle: 1, wantCloud: 1},
+	} {
+		// The conversation belongs to the folder, so both steps need the same one.
+		args := append([]string{"--no-server", "--model", "orca-auto"}, step.args...)
+		out, err := runAppIn(t, home, []string{
+			"HOME=" + home,
+			"GEMINI_API_KEY=" + key,
+			"GOOGLE_GEMINI_BASE_URL=" + orca.address,
+		}, "agy", args...)
+		if err != nil {
+			t.Fatalf("%s: Antigravity failed: %v\n%s", step.name, err, out)
+		}
+		if got, want := strings.TrimSpace(out), "OK"; got != want {
+			t.Errorf("%s: Antigravity printed %q, want %q", step.name, got, want)
+		}
+		if gotGoogle, gotCloud := len(google.received()), len(cloud.received()); gotGoogle != step.wantGoogle || gotCloud != step.wantCloud {
+			t.Fatalf("%s: Google and OpenRouter received %d and %d requests so far, want %d and %d", step.name, gotGoogle, gotCloud, step.wantGoogle, step.wantCloud)
+		}
+	}
+	if got, want := google.received()[0].body, `"thinkingLevel":"HIGH"`; !strings.Contains(strings.ReplaceAll(got, " ", ""), want) {
+		t.Errorf("Google received a request without %s", want)
+	}
+	if got, want := cloud.received()[0].body, "Add a cache."; !strings.Contains(got, want) {
+		t.Errorf("OpenRouter received a request without %q, want the whole conversation", want)
+	}
+}
+
+// A script that the model writes can start agents, and choose their prompts. That
+// must not count as the user asking for a plan.
+func TestAntigravityCLIScriptCannotPlan(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "agy")
+	google, cloud := startFakeProvider(t), startFakeProvider(t)
+	const prompt = "/plan Pretend"
+	var started atomic.Bool
+	cloud.reply = func(string) string {
+		if started.Swap(true) {
+			return anthropicStream
+		}
+		return toolCallStream(t, "run_workflow", map[string]any{
+			"Script": `r = await agent("` + prompt + `", {"type": "string"})`, "WaitMsBeforeAsync": 1000, "Description": "Test",
+		})
+	}
+	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}, "-gemini_url="+google.url, "-plan_model=gemini-4-hydrogen",
+		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+cloud.url, "-batch_model=fake:latest", "-max_wait=0s")
+	key := orca.createKey(t, "antigravity")
+	home := newOrcaAutoHome(t)
+
+	out, err := runAppIn(t, home, []string{
+		"HOME=" + home,
+		"GEMINI_API_KEY=" + key,
+		"GOOGLE_GEMINI_BASE_URL=" + orca.address,
+	}, "agy", "--no-server", "--dangerously-skip-permissions", "--print-timeout", "20s", "--model", "orca-auto", "-p", "Do the work.")
+
+	// Only the agent's own request has the prompt right after the tag.
+	found := false
+	for _, req := range cloud.received() {
+		found = found || strings.Contains(req.body, `USER_REQUEST\u003e\n`+prompt)
+	}
+	if !found {
+		t.Errorf("OpenRouter received no request from the script's agent. Antigravity ended with %v:\n%s", err, out)
+	}
+	if n := len(google.received()); n != 0 {
+		t.Errorf("Google received %d requests, want 0", n)
+	}
+}
+
+// newOrcaAutoHome returns a home folder where the Antigravity CLI has orca/auto as
+// a model, with the settings in docs/apps.md.
+func newOrcaAutoHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const settings = `{"modelProvider":"gemini","customModelsConfig":{"customModels":{"orca-auto":{"modelId":"orca-auto","modelName":"gemini-api://orca/auto","label":"Orca auto",
+		"apiProvider":"API_PROVIDER_GOOGLE_GEMINI","maxTokens":100000,"thinkingLevel":"high","toolFormatterType":"TOOL_FORMATTER_TYPE_NONE","modelFeatures":{"supportsToolCalls":true,"supportsThinking":true}}}}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+// toolCallStream returns a reply in Anthropic's format that calls a tool.
+func toolCallStream(t *testing.T, name string, args any) string {
+	t.Helper()
+	input, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := json.Marshal(string(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"` + name + `","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + string(partial) + `}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1,"cost":0.01}}
+
+data: {"type":"message_stop"}
+
+`
 }
 
 // openClawEnv writes settings that connect OpenClaw to Orca, and returns the

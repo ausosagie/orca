@@ -79,6 +79,11 @@ type Options struct {
 	GeminiURL *url.URL
 	GeminiKey string
 
+	// PlanModel answers requests for orca/auto in Gemini's format that are part of
+	// making a plan. It is a Gemini model whose price is known, or one of
+	// OpenRouterModels. If it is empty, planning is like any other work.
+	PlanModel string
+
 	// Ledger limits what Orca's own keys may spend. If it is nil, they may not
 	// spend anything.
 	Ledger *spending.Ledger
@@ -122,6 +127,7 @@ type Server struct {
 	ledger           *spending.Ledger   // nil if Orca may not spend anything
 	geminiURL        *url.URL
 	geminiKey        string
+	planModel        string // empty if planning is like any other work
 
 	batch         *localModel  // the batch model, measured once orca/auto needs it
 	measuring     sync.RWMutex // locked while the batch model is measured
@@ -152,6 +158,7 @@ func New(opts Options) *Server {
 		ledger:           opts.Ledger,
 		geminiURL:        opts.GeminiURL,
 		geminiKey:        opts.GeminiKey,
+		planModel:        opts.PlanModel,
 	}
 	s.batch = &localModel{name: opts.BatchModel, ollama: s.ollama}
 	s.maxWait = opts.MaxWait

@@ -173,6 +173,46 @@ func TestParseOpenRouterModels(t *testing.T) {
 	}
 }
 
+func TestServeRejectsUnknownPlanModels(t *testing.T) {
+	for _, model := range []string{"gemini-9", "gemini-4-hydrogen-high", "claude-opus-5-6", "orca/batch", "maker/other"} {
+		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-openrouter_models=maker/model", "-plan_model=" + model})
+		if err == nil || !strings.Contains(err.Error(), "invalid -plan_model") || !strings.Contains(err.Error(), model) {
+			t.Errorf("serve with plan model %s = %v, want an error that names it", model, err)
+		}
+	}
+	for _, model := range []string{"", "gemini-4-hydrogen", "maker/model"} {
+		// The port is checked later, and stops Orca from starting.
+		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-openrouter_models=maker/model", "-plan_model=" + model})
+		if err == nil || !strings.Contains(err.Error(), "invalid port") {
+			t.Errorf("serve with plan model %q = %v, want only an error about the port", model, err)
+		}
+	}
+}
+
+func TestPlanModelNeeds(t *testing.T) {
+	tests := []struct {
+		name                         string
+		model, geminiKey, openRouter string
+		hasLimit                     bool
+		want                         string
+	}{
+		{name: "not_set"},
+		{name: "gemini", model: "gemini-4-hydrogen", geminiKey: "key", hasLimit: true},
+		{name: "openrouter", model: "maker/model", openRouter: "key", hasLimit: true},
+		{name: "gemini_with_the_other_key", model: "gemini-4-hydrogen", openRouter: "key", hasLimit: true, want: "GEMINI_API_KEY"},
+		{name: "openrouter_with_the_other_key", model: "maker/model", geminiKey: "key", hasLimit: true, want: "OPENROUTER_API_KEY"},
+		{name: "no_limit", model: "gemini-4-hydrogen", geminiKey: "key", want: "monthly_limit"},
+		{name: "nothing", model: "gemini-4-hydrogen", want: "GEMINI_API_KEY and monthly_limit"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := planModelNeeds(test.model, test.geminiKey, test.openRouter, test.hasLimit); got != test.want {
+				t.Errorf("planModelNeeds(%q, %q, %q, %t) = %q, want %q", test.model, test.geminiKey, test.openRouter, test.hasLimit, got, test.want)
+			}
+		})
+	}
+}
+
 func TestServeReadsSettingsFile(t *testing.T) {
 	tests := []struct {
 		name     string
