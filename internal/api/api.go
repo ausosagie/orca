@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ausosagie/orca/internal/keys"
 	"github.com/ausosagie/orca/internal/ollama"
 	"github.com/ausosagie/orca/internal/router"
 )
@@ -30,15 +31,23 @@ const (
 	destinationHeader = "X-Orca-Destination"
 	// classHeader is Claude Code's label for the kind of request.
 	classHeader = "X-Claude-Code-Request-Class"
+	// keyHeader carries an app's Orca key when the app also sends a credential
+	// for the provider.
+	keyHeader = "X-Orca-Key"
 )
 
-// Options configures a Server. AnthropicURL, OllamaURL, BatchModel and Logger
-// are required.
+// Options configures a Server. AnthropicURL, OllamaURL, BatchModel, Keys and
+// Logger are required.
 type Options struct {
 	AnthropicURL *url.URL
 	OllamaURL    *url.URL
 	BatchModel   string // Ollama model that serves orca/batch
+	Keys         *keys.Store
 	Logger       *slog.Logger
+
+	// AnthropicKey is Orca's own API key. It pays for requests from apps that
+	// have an Orca key and send no credential for Anthropic.
+	AnthropicKey string
 
 	// ForwardClaudeLogin allows requests signed in with a Claude account, and
 	// not an API key, to be passed on to Anthropic. The sign-in is never stored
@@ -60,6 +69,8 @@ type Server struct {
 	local        *httputil.ReverseProxy
 	ollama       *ollama.Client
 	batchModel   string
+	keys         *keys.Store
+	anthropicKey string
 	forwardLogin bool
 	logger       *slog.Logger
 
@@ -73,6 +84,8 @@ func New(opts Options) *Server {
 		mux:          http.NewServeMux(),
 		ollama:       ollama.New(opts.OllamaURL),
 		batchModel:   opts.BatchModel,
+		keys:         opts.Keys,
+		anthropicKey: opts.AnthropicKey,
 		forwardLogin: opts.ForwardClaudeLogin,
 		logger:       opts.Logger,
 	}
@@ -89,9 +102,9 @@ func New(opts Options) *Server {
 		}
 	}
 
-	s.mux.HandleFunc("POST /v1/messages", s.serveMessages)
-	s.mux.HandleFunc("POST /v1/messages/count_tokens", s.serveCountTokens)
-	s.mux.HandleFunc("POST /v1/chat/completions", s.serveChatCompletions)
+	s.mux.HandleFunc("POST /v1/messages", s.identified(s.serveMessages))
+	s.mux.HandleFunc("POST /v1/messages/count_tokens", s.identified(s.serveCountTokens))
+	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
 	return s
 }
 
@@ -110,8 +123,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// identified returns a handler that finds out which app sent a request before
+// passing it to next. It refuses requests with an unknown key.
+func (s *Server) identified(next func(http.ResponseWriter, *http.Request, keys.App)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		app, err := s.keys.Identify(takeKey(r.Header))
+		if errors.Is(err, keys.ErrUnknownKey) {
+			writeError(w, r, http.StatusUnauthorized, "missing or unknown Orca key, create one with: orca keys create <app name>")
+			return
+		}
+		if err != nil {
+			s.logger.Error("Checking an app key", "error", err)
+			writeError(w, r, http.StatusInternalServerError, "Orca could not check its app keys, see its log")
+			return
+		}
+		next(w, r, app)
+	}
+}
+
 // serveMessages handles requests in Anthropic's format.
-func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.App) {
 	body, model, err := readRequest(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
@@ -119,15 +150,19 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, body)
+		s.sendToOllama(w, r, app, body)
 	case strings.HasPrefix(model, claudePrefix):
+		if !app.AllowCloud {
+			writeLocalOnlyError(w, r, app, model)
+			return
+		}
 		if s.answerFast(w, r, body, model) {
 			return
 		}
 		if r.Context().Err() != nil {
 			return // the app disconnected, so nobody is waiting for a reply
 		}
-		s.sendToAnthropic(w, r)
+		s.sendToAnthropic(w, r, app)
 	default:
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s and Claude models", model, router.BatchModel))
 	}
@@ -135,7 +170,7 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request) {
 
 // serveCountTokens handles token counting in Anthropic's format. Only prompts
 // for Claude may reach Anthropic, even to be counted.
-func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request, app keys.App) {
 	_, model, err := readRequest(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
@@ -145,11 +180,15 @@ func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("token counting is not available for %q", model))
 		return
 	}
-	s.sendToAnthropic(w, r)
+	if !app.AllowCloud {
+		writeLocalOnlyError(w, r, app, model)
+		return
+	}
+	s.sendToAnthropic(w, r, app)
 }
 
 // serveChatCompletions handles requests in OpenAI's format.
-func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, app keys.App) {
 	body, model, err := readRequest(r)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
@@ -159,7 +198,7 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, router.BatchModel))
 		return
 	}
-	s.sendToOllama(w, r, body)
+	s.sendToOllama(w, r, app, body)
 }
 
 // answerFast answers a small side request with the local model. It reports
@@ -196,19 +235,28 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, body []byte,
 	return true
 }
 
-// sendToAnthropic forwards a request exactly as received.
-func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request) {
+// sendToAnthropic forwards a request as received, except that Orca's own API key
+// is added if the app has an Orca key and sent no other credential.
+func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app keys.App) {
 	if usesClaudeLogin(r.Header) && !s.forwardLogin {
 		writeError(w, r, http.StatusForbidden, "this request is signed in with a Claude account, start Orca with -forward_claude_login to allow that")
 		return
 	}
-	s.logger.Info("Routing request", "path", r.URL.Path, "to", "anthropic", "class", r.Header.Get(classHeader))
+	hasCredential := hasValue(r.Header, "Authorization") || hasValue(r.Header, "X-Api-Key")
+	if app.Name != "" && !hasCredential {
+		if s.anthropicKey == "" {
+			writeError(w, r, http.StatusForbidden, "Orca has no Anthropic API key, set ANTHROPIC_API_KEY before starting it")
+			return
+		}
+		r.Header.Set("X-Api-Key", s.anthropicKey)
+	}
+	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "anthropic", "class", r.Header.Get(classHeader))
 	s.anthropic.ServeHTTP(w, r)
 }
 
 // sendToOllama sends a request to the batch model, after checking that the
 // whole prompt fits. Ollama would otherwise cut it short without saying so.
-func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, body []byte) {
+func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, app keys.App, body []byte) {
 	s.localRequests.Add(1)
 	defer s.localRequests.Add(-1)
 
@@ -234,7 +282,7 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, body []byt
 		return
 	}
 	setBody(r, body)
-	s.logger.Info("Routing request", "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
+	s.logger.Info("Routing request", "app", app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
 	s.local.ServeHTTP(w, r)
 }
 
@@ -260,6 +308,33 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 			writeError(w, r, http.StatusBadGateway, "could not reach "+destination)
 		},
 	}
+}
+
+// takeKey returns the Orca key in h, or "" if there is none. Apps can send it in
+// keyHeader or in place of the provider's credential. It is removed from all of
+// those headers, so that it isn't passed on to a provider.
+func takeKey(h http.Header) string {
+	key := h.Get(keyHeader)
+	h.Del(keyHeader)
+	for _, name := range []string{"X-Api-Key", "Authorization"} {
+		// The key can follow a word such as "Bearer" and any amount of space.
+		value := strings.Join(h.Values(name), " ")
+		start := strings.Index(value, keys.Prefix)
+		if start < 0 {
+			continue
+		}
+		if key == "" {
+			key = strings.TrimSpace(value[start:])
+		}
+		h.Del(name)
+	}
+	return key
+}
+
+// hasValue reports whether h has a value for name. Unlike Get, it looks past an
+// empty first value.
+func hasValue(h http.Header, name string) bool {
+	return strings.Join(h.Values(name), "") != ""
 }
 
 // readRequest returns a request's body and the model it asks for. The body can
@@ -356,5 +431,5 @@ func estimatedTokens(body []byte) int {
 // usesClaudeLogin reports whether a request is signed in with a Claude account.
 // Those requests carry an OAuth beta value.
 func usesClaudeLogin(h http.Header) bool {
-	return h.Get("Authorization") != "" && strings.Contains(strings.Join(h.Values("Anthropic-Beta"), ","), "oauth")
+	return hasValue(h, "Authorization") && strings.Contains(strings.Join(h.Values("Anthropic-Beta"), ","), "oauth")
 }

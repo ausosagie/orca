@@ -10,7 +10,7 @@ Orca is a self-hosted server that makes many models, on your own devices and in 
 
 - Work with existing apps, without changes to them.
 - Save money by default, with other strategies available.
-- Serve coding agents (Claude Code first) and background batch jobs.
+- Serve coding agents (Claude Code first), OpenClaw, and background batch jobs.
 - Keep an app's requests on local devices when its key says so.
 - Become easy enough for non-technical people to run.
 
@@ -38,7 +38,7 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
   - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
 - **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
 - **No format translation in v1.** Anthropic-format requests go to Ollama or Anthropic. OpenAI-format requests go to Ollama or OpenRouter.
-- **Storage:** `orca.yaml` for settings, SQLite for nodes, app keys, usage and routing decisions.
+- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), and SQLite for nodes, usage and routing decisions. The last isn't built yet.
 
 ## How a request is routed
 
