@@ -190,6 +190,19 @@ func TestStatusErrors(t *testing.T) {
 	}
 }
 
+func TestStatusCountsLMStudioAsLocal(t *testing.T) {
+	dir := t.TempDir()
+	log := usage.NewLog(usageDir(dir))
+	when := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	if err := log.Add(usage.Record{Time: when, App: "app", Model: "meta/muse-glimmer-1.5", Provider: "lmstudio", Status: 200, Seconds: 2, Tokens: &usage.Tokens{Input: 10, Output: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	got := runStatus(t, "-config_dir="+dir, "-port="+unusedPort, "-month=2026-12")
+	if want := "Answered on this device: 1 of 1 requests (100%)"; !strings.Contains(got, want) {
+		t.Errorf("status printed:\n%s\nwant it to contain %q", got, want)
+	}
+}
+
 func TestFormatCount(t *testing.T) {
 	tests := []struct {
 		n    int64

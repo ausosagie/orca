@@ -13,25 +13,77 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ausosagie/orca/internal/lmstudio"
 	"github.com/ausosagie/orca/internal/ollama"
 	"github.com/ausosagie/orca/internal/router"
 )
+
+type localSpeed struct {
+	tokensPerSecond float64
+	loadTime        time.Duration
+}
+
+type localBackend interface {
+	ContextLength(ctx context.Context, model string) (int, error)
+	LoadedContextLength(ctx context.Context, model string) (int, bool, error)
+	MeasureSpeed(ctx context.Context, model string) (localSpeed, error)
+}
+
+type ollamaBackend struct {
+	client *ollama.Client
+}
+
+func (b ollamaBackend) ContextLength(ctx context.Context, model string) (int, error) {
+	return b.client.ContextLength(ctx, model)
+}
+
+func (b ollamaBackend) LoadedContextLength(ctx context.Context, model string) (int, bool, error) {
+	return b.client.LoadedContextLength(ctx, model)
+}
+
+func (b ollamaBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
+	speed, err := b.client.MeasureSpeed(ctx, model)
+	if err != nil {
+		return localSpeed{}, err
+	}
+	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime}, nil
+}
+
+type lmstudioBackend struct {
+	client *lmstudio.Client
+}
+
+func (b lmstudioBackend) ContextLength(ctx context.Context, model string) (int, error) {
+	return b.client.ContextLength(ctx, model)
+}
+
+func (b lmstudioBackend) LoadedContextLength(ctx context.Context, model string) (int, bool, error) {
+	return b.client.LoadedContextLength(ctx, model)
+}
+
+func (b lmstudioBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
+	speed, err := b.client.MeasureSpeed(ctx, model)
+	if err != nil {
+		return localSpeed{}, err
+	}
+	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime}, nil
+}
 
 // fastModel is a local model that answers small side requests, with Claude as
 // the backup.
 type fastModel struct {
 	localModel
 	maxWait time.Duration
-	url     *url.URL // Ollama's Anthropic-format endpoint
+	url     *url.URL // local server's Anthropic-format endpoint
 }
 
-// localModel is an Ollama model whose speed can be measured.
+// localModel is a local model whose speed can be measured.
 type localModel struct {
-	name   string
-	ollama *ollama.Client
+	name    string
+	backend localBackend
 
 	mu            sync.Mutex // guards the fields below
-	speed         ollama.Speed
+	speed         localSpeed
 	contextTokens int
 	retryAt       time.Time // when to measure again after a failure
 }
@@ -41,7 +93,7 @@ type localModel struct {
 func (l *localModel) needsMeasuring() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.speed.TokensPerSecond <= 0 && !time.Now().Before(l.retryAt)
+	return l.speed.tokensPerSecond <= 0 && !time.Now().Before(l.retryAt)
 }
 
 const measureRetryDelay = 5 * time.Minute
@@ -49,10 +101,10 @@ const measureRetryDelay = 5 * time.Minute
 // measure finds out how fast the model is on this device. Until it succeeds,
 // the model isn't used.
 func (l *localModel) measure(ctx context.Context) error {
-	speed, err := l.ollama.MeasureSpeed(ctx, l.name)
+	speed, err := l.backend.MeasureSpeed(ctx, l.name)
 	var contextTokens int
 	if err == nil {
-		contextTokens, err = l.ollama.ContextLength(ctx, l.name)
+		contextTokens, err = l.backend.ContextLength(ctx, l.name)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -70,13 +122,13 @@ func (l *localModel) state(ctx context.Context, busy bool) (router.LocalModel, e
 	l.mu.Lock()
 	m := router.LocalModel{
 		ContextTokens:   l.contextTokens,
-		TokensPerSecond: l.speed.TokensPerSecond,
-		LoadTime:        l.speed.LoadTime,
+		TokensPerSecond: l.speed.tokensPerSecond,
+		LoadTime:        l.speed.loadTime,
 		Busy:            busy,
 	}
 	l.mu.Unlock()
 
-	contextTokens, loaded, err := l.ollama.LoadedContextLength(ctx, l.name)
+	contextTokens, loaded, err := l.backend.LoadedContextLength(ctx, l.name)
 	if err != nil {
 		return router.LocalModel{}, err
 	}

@@ -162,7 +162,7 @@ func writeUsage(b *strings.Builder, month string, records []usage.Record) {
 		}
 		routes[key].add(r)
 		all.add(r)
-		if r.Provider == "ollama" {
+		if r.Provider == "ollama" || r.Provider == "lmstudio" {
 			local.add(r)
 		}
 	}

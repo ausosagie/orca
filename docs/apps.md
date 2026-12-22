@@ -410,3 +410,17 @@ openclaw automations create "0 7 * * *" "Write a one-line reminder to review tod
 - **Turn off tools and use the light context.** They make up most of OpenClaw's prompt, and small local models use tools badly. See the timings in [findings.md](findings.md#openclaw).
 - **Keep `--fallbacks=` on private jobs,** with nothing after the `=`. Windows PowerShell would drop an empty `""`. Orca keeps a local-only key's requests on this device, but it can't stop OpenClaw from retrying with another provider.
 - **On Windows, choose OpenClaw's native gateway.** One that runs in WSL can't reach Orca by default.
+
+## LM Studio
+
+Orca can use [LM Studio](https://lmstudio.ai) instead of Ollama for local models. Start LM Studio's local server, then set `lmstudio_url` and your model keys in `orca.yaml` (and restart Orca):
+
+```yaml
+lmstudio_url: http://127.0.0.1:1234
+batch_model: meta/muse-glimmer-1.5
+fast_model: liquid/lfm2.5-1.2b
+```
+
+- Set either `ollama_url` or `lmstudio_url`, not both. Like `ollama_url`, `lmstudio_url` must point to this device.
+- Orca checks the model's loaded context length through LM Studio's native v1 REST API (`/api/v1/models`, `/api/v1/models/load`, `/api/v1/models/unload`, and `/api/v1/chat`), and refuses HTTP redirects.
+- `orca status` counts LM Studio requests as answered on this device.

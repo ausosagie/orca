@@ -32,10 +32,11 @@ func serve(args []string) error {
 	port := flags.Int("port", defaultPort, "local port to listen on")
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
-	batchModel := flags.String("batch_model", "llama3.1:latest", "Ollama model that serves orca/batch")
+	lmstudioURL := flags.String("lmstudio_url", "", "LM Studio address, such as http://localhost:1234 (uses LM Studio instead of Ollama)")
+	batchModel := flags.String("batch_model", "llama3.1:latest", "local model that serves orca/batch")
 	batchThinking := flags.Bool("batch_thinking", true, "let the batch model think before it answers; false applies only to requests that don't use tools")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
-	fastModel := flags.String("fast_model", "", "Ollama model for Claude Code's small side requests (default: send them to Claude)")
+	fastModel := flags.String("fast_model", "", "local model for Claude Code's small side requests (default: send them to Claude)")
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
 	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas; orca/auto uses the first (default: none)")
 	geminiURL := flags.String("gemini_url", "https://generativelanguage.googleapis.com", "Gemini API address")
@@ -94,17 +95,35 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	ollamaAddress, err := parseHTTPURL(*ollamaURL)
-	if err != nil {
-		return fmt.Errorf("invalid -ollama_url: %w", err)
-	}
-	if !api.IsThisDevice(ollamaAddress.Hostname()) {
-		return errors.New("invalid -ollama_url: it must be on this device, because local-only apps rely on that")
+	ollamaSet := false
+	flags.Visit(func(f *flag.Flag) { ollamaSet = ollamaSet || f.Name == "ollama_url" })
+	if *lmstudioURL != "" && ollamaSet {
+		return errors.New("set either -ollama_url or -lmstudio_url, not both")
 	}
 
-	for _, model := range []string{*batchModel, *fastModel} {
-		if ollama.IsCloudModel(model) {
-			return fmt.Errorf("%q runs on Ollama's cloud service, choose a model that runs on this device", model)
+	var ollamaAddress, lmstudioAddress *url.URL
+	localProvider := "ollama"
+	if *lmstudioURL != "" {
+		localProvider = "lmstudio"
+		lmstudioAddress, err = parseHTTPURL(*lmstudioURL)
+		if err != nil {
+			return fmt.Errorf("invalid -lmstudio_url: %w", err)
+		}
+		if !api.IsThisDevice(lmstudioAddress.Hostname()) {
+			return errors.New("invalid -lmstudio_url: it must be on this device, because local-only apps rely on that")
+		}
+	} else {
+		ollamaAddress, err = parseHTTPURL(*ollamaURL)
+		if err != nil {
+			return fmt.Errorf("invalid -ollama_url: %w", err)
+		}
+		if !api.IsThisDevice(ollamaAddress.Hostname()) {
+			return errors.New("invalid -ollama_url: it must be on this device, because local-only apps rely on that")
+		}
+		for _, model := range []string{*batchModel, *fastModel} {
+			if ollama.IsCloudModel(model) {
+				return fmt.Errorf("%q runs on Ollama's cloud service, choose a model that runs on this device", model)
+			}
 		}
 	}
 
@@ -142,6 +161,7 @@ func serve(args []string) error {
 	handler := api.New(api.Options{
 		AnthropicURL:       anthropicAddress,
 		OllamaURL:          ollamaAddress,
+		LMStudioURL:        lmstudioAddress,
 		BatchModel:         *batchModel,
 		NoBatchThinking:    !*batchThinking,
 		Keys:               store,
@@ -174,7 +194,7 @@ func serve(args []string) error {
 	go func() {
 		serveErr <- server.Serve(listener)
 	}()
-	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "batch_model", *batchModel, "app_keys", len(apps))
+	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "local_provider", localProvider, "batch_model", *batchModel, "app_keys", len(apps))
 	if len(apps) == 0 {
 		logger.Warn("There are no app keys, so any program on this device can use Orca", "config_dir", *configDir)
 	}

@@ -60,7 +60,7 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 	req := geminiRequest{app: app, body: body, requested: model, method: method}
 	switch {
 	case model == router.BatchModel:
-		s.serveTranslated(w, r, req, s.sendToOllama)
+		s.serveTranslated(w, r, req, s.sendToLocal)
 	case model == router.AutoModel && s.canPlan(app) && isPlanning(body):
 		s.servePlan(w, r, req)
 	case model == router.AutoModel:

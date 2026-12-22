@@ -19,7 +19,7 @@ import (
 // that fails before replying.
 func (s *Server) serveAuto(w http.ResponseWriter, r *http.Request, req appRequest) {
 	sendLocal := func(w http.ResponseWriter, r *http.Request) {
-		s.sendToOllama(w, r, req)
+		s.sendToLocal(w, r, req)
 	}
 	if !req.app.AllowCloud || req.app.Name == "" || s.openRouterKey == "" || s.ledger == nil || len(s.openRouterModels) == 0 {
 		sendLocal(w, r)
