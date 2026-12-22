@@ -88,4 +88,14 @@ Raw Markdown is at `https://raw.githubusercontent.com/google/styleguide/gh-pages
 ## After writing Go
 
 1. Run `gofmt -l .`, `go vet ./...` and the affected tests.
-2. Before a commit, run the `go-style-reviewer` agent on the changes and fix what it reports as **Must fix**. Raise anything you disagree with rather than skipping it silently.
+2. Before a commit, run the reviewers that apply, in parallel. Fix what they report as **Must fix**, and raise anything you disagree with rather than skipping it silently.
+
+   | Change | Reviewer |
+   |---|---|
+   | Any Go code | `go-style-reviewer` |
+   | New or changed behaviour | `logic-reviewer` for the code, `qa-reviewer` for its tests |
+   | Keys, credentials, routing, providers, spending, settings or network access | `security-reviewer` |
+
+   Give each reviewer only its own job. Check anything listed under **Outside this review** yourself, or pass it to the right reviewer.
+
+3. Before merging a branch, run the `e2e` skill.

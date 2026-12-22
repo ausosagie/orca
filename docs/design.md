@@ -71,7 +71,12 @@ Scripts ──/v1/chat/completions──> identify → classify → filter → s
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
 - Check the runtime's real context size, and never route a prompt that would be cut off.
 - Never send a local-only app's request to the cloud, even when every node is down.
-- Never store or log credentials.
+- Refuse a model name Orca doesn't recognize. A mistyped local model must not send a private prompt to the cloud.
+- Refuse requests when a check can't be completed, such as when the app key file is damaged. A lost setting must mean less access, not more.
+- Never store or log credentials. Orca keeps only hashes of its own app keys.
+- Never pass an Orca key to a provider, or one provider's credential to another.
+- Use Orca's own provider keys only for apps that have an Orca key.
+- Never start a paid request once it could pass a spending limit, including when many arrive at once. (Spending limits aren't built yet.)
 
 ## Build order
 

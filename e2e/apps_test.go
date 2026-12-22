@@ -1,0 +1,165 @@
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const ollamaURL = "http://127.0.0.1:11434"
+
+// requireApp skips the test unless -apps is set. With -apps, a missing program
+// is an error, because a skipped test would look like a passing one.
+func requireApp(t *testing.T, name string) {
+	t.Helper()
+	if !*realApps {
+		t.Skip("needs -apps")
+	}
+	if _, err := exec.LookPath(name); err != nil {
+		t.Fatalf("Finding the %s program: %v", name, err)
+	}
+}
+
+// runApp runs an app in an empty directory, with only PATH and env from outside.
+// That keeps the test away from the user's settings, sign-ins and history.
+func runApp(t *testing.T, env []string, name string, args ...string) (output string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestClaudeCode(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "claude")
+	cloud := startFakeProvider(t)
+	orca := startOrca(t, nil, "-anthropic_url="+cloud.url, "-ollama_url="+ollamaURL)
+	key := orca.createKey(t, "claude-code")
+	home := t.TempDir()
+
+	out, err := runApp(t, []string{
+		"HOME=" + home,
+		"CLAUDE_CONFIG_DIR=" + filepath.Join(home, "claude"),
+		"ANTHROPIC_API_KEY=provider-key",
+		"ANTHROPIC_BASE_URL=" + orca.address,
+		"ANTHROPIC_CUSTOM_HEADERS=X-Orca-Key: " + key,
+		"CLAUDE_CODE_GATEWAY_HINT_HEADERS=1",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", // no update checks or usage reports
+	}, "claude", "-p", "Reply with only the word OK.", "--model", "sonnet")
+	if err != nil {
+		t.Fatalf("Claude Code failed: %v\n%s", err, out)
+	}
+
+	if got, want := strings.TrimSpace(out), "OK"; got != want {
+		t.Errorf("Claude Code printed %q, want %q", got, want)
+	}
+	// Routing depends on this label, so a Claude Code update that drops it
+	// matters.
+	labelled := false
+	for _, req := range cloud.received() {
+		if req.header.Get("X-Claude-Code-Request-Class") == "main" {
+			labelled = true
+		}
+		if got, want := req.header.Get("X-Api-Key"), "provider-key"; got != want {
+			t.Errorf("Cloud provider received X-Api-Key = %q, want %q", got, want)
+		}
+	}
+	if !labelled {
+		t.Error("Cloud provider received no request labelled main, want Claude Code's prompt")
+	}
+	if got := cloud.orcaKeyHeaders(); len(got) > 0 {
+		t.Errorf("Cloud provider received Orca keys in headers %q, want none", got)
+	}
+}
+
+// openClawEnv writes settings that connect OpenClaw to Orca, and returns the
+// environment to run it in. It turns tools off, as docs/apps.md recommends for
+// local models.
+func openClawEnv(t *testing.T, address, key string) []string {
+	t.Helper()
+	home := t.TempDir()
+	model := func(id string) []map[string]any {
+		return []map[string]any{{"id": id, "name": id, "contextWindow": 32768, "contextTokens": 18000, "maxTokens": 2000, "input": []string{"text"}}}
+	}
+	settings, err := json.Marshal(map[string]any{
+		"tools": map[string]any{"deny": []string{"*"}},
+		"agents": map[string]any{"defaults": map[string]any{
+			"model":            "orcalocal/orca/batch",
+			"workspace":        filepath.Join(home, "workspace"),
+			"contextInjection": "never",
+		}},
+		"models": map[string]any{"providers": map[string]any{
+			"orca":      map[string]any{"baseUrl": address, "api": "anthropic-messages", "apiKey": key, "models": model("claude-opus-5-5")},
+			"orcalocal": map[string]any{"baseUrl": address + "/v1", "api": "openai-completions", "apiKey": key, "timeoutSeconds": 90, "models": model("orca/batch")},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "openclaw.json")
+	if err := os.WriteFile(path, settings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return []string{
+		"HOME=" + home,
+		"OPENCLAW_HOME=" + home,
+		"OPENCLAW_STATE_DIR=" + filepath.Join(home, "state"),
+		"OPENCLAW_CONFIG_PATH=" + path,
+	}
+}
+
+func TestOpenClawLocalOnly(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "openclaw")
+	cloud := startFakeProvider(t)
+	orca := startOrca(t, []string{"ANTHROPIC_API_KEY=provider-key"},
+		"-anthropic_url="+cloud.url, "-ollama_url="+ollamaURL, "-batch_model="+*localModel)
+	key := orca.createKey(t, "-local_only", "openclaw")
+
+	// The local model really runs here. Its answers vary too much to check, so this
+	// only checks that OpenClaw accepted one.
+	out, err := runApp(t, openClawEnv(t, orca.address, key), "openclaw", "agent", "--local", "--agent", "main",
+		"--message", "Summarize in one sentence: The backup ran at 02:00, copied 41 GB, and skipped two open files.")
+	if err != nil {
+		t.Errorf("OpenClaw with the local model failed: %v\n%s", err, out)
+	}
+	if want := "to=ollama"; !strings.Contains(orca.log.String(), want) {
+		t.Errorf("orca's log has no %q, want OpenClaw's request to reach the local model:\n%s", want, orca.log)
+	}
+
+	out, err = runApp(t, openClawEnv(t, orca.address, key), "openclaw", "agent", "--local", "--agent", "main",
+		"--model", "orca/claude-opus-5-5", "--message", "Reply OK")
+	if err == nil {
+		t.Errorf("OpenClaw got a reply from a cloud model with a local-only key:\n%s", out)
+	}
+	// OpenClaw could also fail for reasons of its own.
+	if want := "Refused a cloud model"; !strings.Contains(orca.log.String(), want) {
+		t.Errorf("orca's log has no %q, so OpenClaw failed for another reason:\n%s", want, out)
+	}
+	if n := len(cloud.received()); n != 0 {
+		t.Errorf("Cloud provider received %d requests, want 0", n)
+	}
+}
+
+func TestOllama(t *testing.T) {
+	t.Parallel()
+	requireApp(t, "ollama")
+	orca := startOrca(t, nil, "-ollama_url="+ollamaURL, "-batch_model="+*localModel)
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
+		status, reply := post(t, orca.address+path, nil, batchRequest)
+		if status != http.StatusOK || !strings.Contains(reply, "OK") {
+			t.Errorf("POST %s = %d %s, want %d and a reply containing OK", path, status, reply, http.StatusOK)
+		}
+	}
+}
