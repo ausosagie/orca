@@ -32,7 +32,7 @@ func serve(args []string) error {
 	port := flags.Int("port", defaultPort, "local port to listen on")
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
-	lmstudioURL := flags.String("lmstudio_url", "", "LM Studio address, such as http://localhost:1234 (uses LM Studio instead of Ollama)")
+	lmstudioURL := flags.String("lmstudio_url", "", "LM Studio address, such as http://localhost:1234 (uses LM Studio instead of Ollama, but not for local-only apps, because it may run models on a linked device)")
 	batchModel := flags.String("batch_model", "llama3.1:latest", "local model that serves orca/batch")
 	batchThinking := flags.Bool("batch_thinking", true, "let the batch model think before it answers; false applies only to requests that don't use tools")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
@@ -114,7 +114,7 @@ func serve(args []string) error {
 			return fmt.Errorf("invalid -lmstudio_url: %w", err)
 		}
 		if !api.IsThisDevice(lmstudioAddress.Hostname()) {
-			return errors.New("invalid -lmstudio_url: it must be on this device, because local-only apps rely on that")
+			return errors.New("invalid -lmstudio_url: it must be on this device, because prompts are sent to it unencrypted")
 		}
 		if !batchSet || *batchModel == "" {
 			return errors.New("set -batch_model (or batch_model in orca.yaml) when using -lmstudio_url")
@@ -202,6 +202,9 @@ func serve(args []string) error {
 		serveErr <- server.Serve(listener)
 	}()
 	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "local_provider", localProvider, "batch_model", *batchModel, "app_keys", len(apps))
+	if localProvider == "lmstudio" {
+		logger.Warn("LM Studio may run models on a device linked to this one, so local-only apps can't use it")
+	}
 	if len(apps) == 0 {
 		logger.Warn("There are no app keys, so any program on this device can use Orca", "config_dir", *configDir)
 	}

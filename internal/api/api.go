@@ -379,7 +379,12 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App
 // logged, because apps often report it as a problem with signing in.
 func (s *Server) refuseCloud(w http.ResponseWriter, r *http.Request, app keys.App, model string) {
 	s.logger.Warn("Refused a cloud model", "app", app.Name, "model", model, "reason", "app is local-only")
-	writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only and %q is a cloud model, available: %s", app.Name, model, router.BatchModel))
+	message := fmt.Sprintf("app %q is local-only and %q is a cloud model", app.Name, model)
+	// Local-only apps can't use LM Studio either, so don't suggest its model.
+	if s.localProvider != "lmstudio" {
+		message += ", available: " + router.BatchModel
+	}
+	writeError(w, r, http.StatusForbidden, message)
 }
 
 // sendToAnthropic forwards a request as received, except that Orca's own API key
@@ -417,11 +422,12 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 }
 
 // sendToLocal sends a request to the batch model, after checking that the
-// whole prompt fits. Local runtimes can otherwise cut it short without saying so.
+// whole prompt fits. Ollama would otherwise cut it short without saying so. LM
+// Studio may run models on another device, so local-only apps can't use it.
 func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequest) {
 	if s.localProvider == "lmstudio" && !req.app.AllowCloud {
 		s.logger.Warn("Refused a local model on LM Studio", "app", req.app.Name, "model", s.batchModel, "reason", "LM Studio may run models on another device")
-		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only and LM Studio cannot confirm that %q runs on this device", req.app.Name, s.batchModel))
+		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only, and LM Studio may run %q on another device, use Ollama for this app", req.app.Name, s.batchModel))
 		return
 	}
 	s.localRequests.Add(1)

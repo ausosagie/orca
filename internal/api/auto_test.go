@@ -89,7 +89,7 @@ func (o autoOrca) ask(t *testing.T, body string) string {
 	switch {
 	case resp.StatusCode == http.StatusOK && reply == chatReply && resp.Header.Get(destinationHeader) == "openrouter/"+paidModel:
 		return "cloud"
-	case resp.StatusCode == http.StatusOK && reply == localReplyText && resp.Header.Get(destinationHeader) == "ollama/local":
+	case resp.StatusCode == http.StatusOK && reply == localReplyText && strings.HasSuffix(resp.Header.Get(destinationHeader), "/local"):
 		return "local"
 	}
 	return fmt.Sprintf("%d %s", resp.StatusCode, reply)
@@ -390,17 +390,20 @@ func TestMeasuringAgainAfterFailure(t *testing.T) {
 	if err := m.measure(cancelled); err == nil {
 		t.Fatal("measure succeeded with a cancelled context")
 	}
-	if m.needsMeasuring() {
+	if m.needsMeasuring(false) {
 		t.Error("The model needs measuring right after a failure, want a pause")
 	}
+	if m.needsMeasuring(true) {
+		t.Error("The load time needs measuring right after a failure, want a pause")
+	}
 	m.retryAt = time.Now()
-	if !m.needsMeasuring() {
+	if !m.needsMeasuring(false) {
 		t.Error("The model doesn't need measuring after the pause")
 	}
 	if err := m.measure(t.Context()); err != nil {
 		t.Fatalf("measure: %v", err)
 	}
-	if m.needsMeasuring() {
+	if m.needsMeasuring(false) {
 		t.Error("The model needs measuring although its speed is known")
 	}
 }

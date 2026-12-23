@@ -34,10 +34,10 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 3. One handler for each API format picks a destination by model name: `serveMessages` (Anthropic), `serveChatCompletions` (OpenAI) and `serveGemini` (Gemini).
 4. The request goes to one of these:
    - `sendToAnthropic`: byte for byte apart from the exceptions in `docs/design.md`, with the app's own credential, or paid for with Orca's key
-   - `sendToLocal`: only if the whole prompt fits, because local runtimes can cut long prompts short or reject them
+   - `sendToLocal`: only if the whole prompt fits, because Ollama cuts long prompts without saying so. It refuses local-only apps if the local server is LM Studio
    - `sendToGemini`: paid for by Orca, and only for requests that are already in Gemini's format
    - `sendToOpenRouter`: paid for by Orca, and only for models that the user allowed
-   - `serveAuto` (`auto.go`): chooses between Ollama and OpenRouter, and tries the other one if the first fails before replying
+   - `serveAuto` (`auto.go`): chooses between the local model and OpenRouter, and tries the other one if the first fails before replying
    - `servePlan` (`plan.go`): the same, but tries `plan_model` first while the Antigravity CLI plans
 5. `meter.go` reads the reply as it passes, to record tokens (`internal/usage`) and the real cost.
 

@@ -54,6 +54,12 @@ func TestCheckFast(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "load_time_unknown",
+			model:   LocalModel{ContextTokens: 4000, TokensPerSecond: 100, LoadTimeUnknown: true},
+			req:     Request{TextOnly: true, Tokens: 1000},
+			wantErr: true,
+		},
+		{
 			name:    "longer_than_context",
 			model:   LocalModel{ContextTokens: 4000, TokensPerSecond: 10000},
 			req:     Request{TextOnly: true, Tokens: 3001},

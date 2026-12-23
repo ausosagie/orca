@@ -202,7 +202,7 @@ type received struct {
 	body   string
 }
 
-// fakeProvider stands in for Anthropic, OpenRouter, Google and Ollama. It answers "OK" in the format
+// fakeProvider stands in for Anthropic, OpenRouter, Google, Ollama and LM Studio. It answers "OK" in the format
 // of the endpoint it is called on, and records each request. It ignores failed
 // writes, because they mean that Orca has gone, which the test notices by itself.
 type fakeProvider struct {
@@ -224,6 +224,12 @@ func startFakeProvider(t *testing.T) *fakeProvider {
 	})
 	mux.HandleFunc("POST /api/generate", func(w http.ResponseWriter, _ *http.Request) { // a speed test
 		io.WriteString(w, `{"prompt_eval_count":500,"prompt_eval_duration":1000000}`)
+	})
+	mux.HandleFunc("GET /api/v1/models", func(w http.ResponseWriter, _ *http.Request) { // LM Studio's list
+		io.WriteString(w, `{"models":[{"key":"fake/local","loaded_instances":[{"id":"fake-copy","config":{"context_length":32768}}]}]}`)
+	})
+	mux.HandleFunc("POST /api/v1/chat", func(w http.ResponseWriter, _ *http.Request) { // LM Studio's speed test
+		io.WriteString(w, `{"stats":{"input_tokens":500,"time_to_first_token_seconds":0.001}}`)
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) { // OpenRouter's prices
 		io.WriteString(w, `{"data":[{"id":"fake/model","context_length":100000,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000001","completion":"0.000001"}}]}`)
