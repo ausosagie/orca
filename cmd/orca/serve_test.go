@@ -63,6 +63,70 @@ func TestServeRejectsOllamaElsewhere(t *testing.T) {
 	}
 }
 
+func TestServeRejectsLMStudioElsewhere(t *testing.T) {
+	for _, address := range []string{"http://192.168.1.20:1234", "https://lmstudio.ai"} {
+		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-lmstudio_url=" + address})
+		if err == nil || !strings.Contains(err.Error(), "must be on this device") {
+			t.Errorf("serve with LM Studio at %s = %v, want an error that it must be on this device", address, err)
+		}
+	}
+}
+
+func TestServeRejectsBothLocalBackends(t *testing.T) {
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=http://127.0.0.1:11434", "-lmstudio_url=http://127.0.0.1:1234", "-batch_model=meta/muse-glimmer-1.5"})
+	if err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Errorf("serve with both -ollama_url and -lmstudio_url = %v, want an error saying not both", err)
+	}
+}
+
+func TestServeRequiresBatchModelWithLMStudio(t *testing.T) {
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-lmstudio_url=http://127.0.0.1:1234"})
+	if err == nil || !strings.Contains(err.Error(), "batch_model") {
+		t.Errorf("serve with -lmstudio_url and no -batch_model = %v, want an error mentioning batch_model", err)
+	}
+}
+
+func TestServeLMStudioFromSettingsFile(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings string
+		wantErr  string
+	}{
+		{
+			name:     "both_addresses_set",
+			settings: "ollama_url: http://127.0.0.1:11434\nlmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			wantErr:  "not both",
+		},
+		{
+			name:     "missing_batch_model",
+			settings: "lmstudio_url: http://127.0.0.1:1234\n",
+			wantErr:  "batch_model",
+		},
+		{
+			name:     "empty_batch_model",
+			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: \"\"\n",
+			wantErr:  "batch_model",
+		},
+		{
+			name:     "valid_lmstudio_settings",
+			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			wantErr:  "invalid port", // from -port=-1, so validation passed
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(settingsPath(dir), []byte(test.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := serve([]string{"-port=-1", "-config_dir=" + dir})
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("serve with %q = %v, want an error containing %q", test.settings, err, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestServeRejectsUnsafeOpenRouterSettings(t *testing.T) {
 	tests := []struct {
 		name    string

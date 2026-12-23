@@ -55,6 +55,7 @@ type LocalModel struct {
 	ContextTokens   int
 	TokensPerSecond float64       // prompt reading speed, or 0 if not measured yet
 	LoadTime        time.Duration // time to load the model, or 0 if it is loaded
+	LoadTimeUnknown bool          // whether it isn't loaded, and nobody knows how long that takes
 	Busy            bool
 }
 
@@ -65,7 +66,7 @@ func (m LocalModel) MaxPromptTokens() int {
 }
 
 // Wait predicts how long m takes to start replying to a prompt. It is only
-// meaningful once TokensPerSecond has been measured.
+// meaningful once TokensPerSecond has been measured, and if the load time is known.
 func (m LocalModel) Wait(tokens int) time.Duration {
 	return m.LoadTime + time.Duration(float64(tokens)/m.TokensPerSecond*float64(time.Second))
 }
@@ -98,6 +99,9 @@ func (m LocalModel) CheckWait(tokens int, maxWait time.Duration) error {
 	}
 	if err := m.CheckFit(tokens); err != nil {
 		return err
+	}
+	if m.LoadTimeUnknown {
+		return errors.New("local model isn't loaded, and its load time is not known yet")
 	}
 	if wait := m.Wait(tokens); wait > maxWait {
 		return fmt.Errorf("predicted wait of %s is over the limit of %s", wait.Round(100*time.Millisecond), maxWait)

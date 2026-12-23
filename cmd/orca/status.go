@@ -154,7 +154,7 @@ func writeUsage(b *strings.Builder, month string, records []usage.Record) {
 		return
 	}
 	routes := make(map[route]*totals)
-	var all, local totals
+	var all, local, lmStudio totals
 	for _, r := range records {
 		key := route{app: r.App, provider: r.Provider, model: r.Model}
 		if routes[key] == nil {
@@ -162,8 +162,11 @@ func writeUsage(b *strings.Builder, month string, records []usage.Record) {
 		}
 		routes[key].add(r)
 		all.add(r)
-		if r.Provider == "ollama" {
+		switch r.Provider {
+		case "ollama":
 			local.add(r)
+		case "lmstudio": // which may run models on another device
+			lmStudio.add(r)
 		}
 	}
 	order := slices.SortedFunc(maps.Keys(routes), func(x, y route) int {
@@ -193,8 +196,14 @@ func writeUsage(b *strings.Builder, month string, records []usage.Record) {
 	table.Flush()
 
 	if answered := all.requests - all.failed; answered > 0 {
-		answeredHere := local.requests - local.failed
-		fmt.Fprintf(b, "\nAnswered on this device: %d of %d requests (%d%%)\n", answeredHere, answered, 100*answeredHere/answered)
+		answeredHere, byLMStudio := local.requests-local.failed, lmStudio.requests-lmStudio.failed
+		b.WriteByte('\n')
+		if answeredHere > 0 || byLMStudio == 0 {
+			fmt.Fprintf(b, "Answered on this device: %d of %d requests (%d%%)\n", answeredHere, answered, 100*answeredHere/answered)
+		}
+		if byLMStudio > 0 {
+			fmt.Fprintf(b, "Answered by LM Studio, on this device or one linked to it: %d of %d requests (%d%%)\n", byLMStudio, answered, 100*byLMStudio/answered)
+		}
 	}
 	if all.unmeasured > 0 {
 		fmt.Fprintf(b, "Tokens leave out %d requests whose reply was cut off or didn't report them.\n", all.unmeasured)

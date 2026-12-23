@@ -108,7 +108,7 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 - Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
 - Check the runtime's real context size, and never route a prompt that would be cut off.
-- Never send a local-only app's request to the cloud, even when every node is down.
+- Never send a local-only app's request to the cloud, even when every node is down. Refuse to send it to LM Studio too, which may run a model on another device without saying so.
 - Refuse a model name Orca doesn't recognize. A mistyped local model must not send a private prompt to the cloud.
 - Refuse requests when a check can't be completed, such as when the app key file is damaged. A lost setting must mean less access, not more.
 - Never store or log text from prompts and replies.

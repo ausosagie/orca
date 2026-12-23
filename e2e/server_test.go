@@ -163,6 +163,49 @@ func TestFastModelFromSettings(t *testing.T) {
 	}
 }
 
+func TestLMStudioFromSettings(t *testing.T) {
+	t.Parallel()
+	cloud, local := startFakeProvider(t), startFakeProvider(t)
+	settings := "lmstudio_url: " + local.url + "\nbatch_model: fake/local\nfast_model: fake/local\nmax_wait: 5s\nforward_claude_login: true"
+	orca := startOrcaWithSettings(t, settings, nil, "-anthropic_url="+cloud.url)
+	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
+
+	if status, reply := post(t, orca.address+"/v1/chat/completions", bearer(private), batchRequest); status != http.StatusForbidden {
+		t.Errorf("Reply to a local-only app = %d %s, want %d", status, reply, http.StatusForbidden)
+	}
+	if n := len(local.received()); n != 0 {
+		t.Errorf("LM Studio received %d requests from a local-only app, want 0", n)
+	}
+	if status, reply := post(t, orca.address+"/v1/chat/completions", bearer(open), batchRequest); status != http.StatusOK || reply != openAIStream {
+		t.Errorf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, openAIStream)
+	}
+	requests := local.received()
+	if len(requests) != 1 || !strings.Contains(requests[0].body, `"model":"fake-copy"`) {
+		t.Fatalf("LM Studio received %+v, want one request for the loaded copy", requests)
+	}
+
+	// Claude answers side requests until Orca has measured the fast model.
+	header := map[string]string{"X-Orca-Key": open, "X-Api-Key": "own-key", "X-Claude-Code-Request-Class": "auxiliary"}
+	for start := time.Now(); len(local.received()) == 1; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("LM Studio received no side requests after 5s")
+		}
+		if status, reply := post(t, orca.address+"/v1/messages", header, claudeRequest); status != http.StatusOK || reply != anthropicStream {
+			t.Fatalf("Reply = %d %q, want %d %q", status, reply, http.StatusOK, anthropicStream)
+		}
+	}
+
+	// The fast model works now, but not for a local-only app.
+	before := len(local.received())
+	header["X-Orca-Key"] = private
+	if status, reply := post(t, orca.address+"/v1/messages", header, claudeRequest); status != http.StatusForbidden {
+		t.Errorf("Reply to a local-only app's side request = %d %s, want %d", status, reply, http.StatusForbidden)
+	}
+	if got := len(local.received()); got != before {
+		t.Errorf("LM Studio received %d side requests from a local-only app, want 0", got-before)
+	}
+}
+
 func TestStoppingFinishesOpenRequests(t *testing.T) {
 	t.Parallel()
 	local := startFakeProvider(t)

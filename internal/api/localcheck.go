@@ -20,6 +20,10 @@ func checkLocalRequest(body []byte) error {
 	if err := json.Unmarshal(body, &request); err != nil {
 		return err
 	}
+	// LM Studio would load the model that this names, whatever Orca is set to use.
+	if len(fieldValues(request, "draft_model")) > 0 {
+		return errors.New("draft_model is not available")
+	}
 	return checkTools(request)
 }
 
@@ -96,6 +100,9 @@ func isTextOnly(body []byte) bool {
 	}
 	var request map[string]any
 	if err := json.Unmarshal(body, &request); err != nil {
+		return false
+	}
+	if len(fieldValues(request, "draft_model")) > 0 { // see checkLocalRequest
 		return false
 	}
 	for _, name := range []string{"tools", "mcp_servers"} {

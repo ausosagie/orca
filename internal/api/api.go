@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ausosagie/orca/internal/keys"
+	"github.com/ausosagie/orca/internal/lmstudio"
 	"github.com/ausosagie/orca/internal/ollama"
 	"github.com/ausosagie/orca/internal/prices"
 	"github.com/ausosagie/orca/internal/router"
@@ -49,17 +50,18 @@ const (
 	HealthReply = "Orca is running\n"
 )
 
-// Options configures a Server. AnthropicURL, OllamaURL, BatchModel, Keys and
-// Logger are required.
+// Options configures a Server. AnthropicURL, BatchModel, Keys and Logger are
+// required, along with either OllamaURL or LMStudioURL.
 type Options struct {
 	AnthropicURL *url.URL
 	OllamaURL    *url.URL
-	BatchModel   string // Ollama model that serves orca/batch
+	LMStudioURL  *url.URL // uses LM Studio instead of Ollama when set
+	BatchModel   string   // local model that serves orca/batch
 	Keys         *keys.Store
 	Logger       *slog.Logger
 
-	// NoBatchThinking asks Ollama not to let BatchModel think before it answers
-	// requests that don't use tools, whatever the app asks for. Some
+	// NoBatchThinking asks the local backend not to let BatchModel think before
+	// it answers requests that don't use tools, whatever the app asks for. Some
 	// models always think. Otherwise the app or the model decides.
 	NoBatchThinking bool
 
@@ -96,7 +98,7 @@ type Options struct {
 	// or logged.
 	ForwardClaudeLogin bool
 
-	// FastModel is an Ollama model that answers Claude Code's side requests,
+	// FastModel is a local model that answers Claude Code's side requests,
 	// such as naming a session, when it can do so within MaxWait. Claude answers
 	// the rest. If FastModel is empty or MaxWait is zero, Claude answers them all.
 	// MaxWait also limits when orca/auto chooses BatchModel.
@@ -107,18 +109,19 @@ type Options struct {
 // Server is an http.Handler that routes requests to models. It is safe for
 // concurrent use.
 type Server struct {
-	mux          *http.ServeMux
-	anthropic    *httputil.ReverseProxy
-	local        *httputil.ReverseProxy
-	ollama       *ollama.Client
-	batchModel   string
-	noThinking   bool // applies to batchModel, for requests that don't use tools
-	keys         *keys.Store
-	anthropicURL *url.URL
-	anthropicKey string
-	forwardLogin bool
-	logger       *slog.Logger
-	usage        *usage.Log // nil if nothing is recorded
+	mux           *http.ServeMux
+	anthropic     *httputil.ReverseProxy
+	local         *httputil.ReverseProxy
+	localBackend  localBackend
+	localProvider string // "ollama" or "lmstudio"
+	batchModel    string
+	noThinking    bool // applies to batchModel, for requests that don't use tools
+	keys          *keys.Store
+	anthropicURL  *url.URL
+	anthropicKey  string
+	forwardLogin  bool
+	logger        *slog.Logger
+	usage         *usage.Log // nil if nothing is recorded
 
 	openRouterModels []string
 	openRouterURL    *url.URL
@@ -140,17 +143,28 @@ type Server struct {
 
 // New returns a Server configured by opts.
 func New(opts Options) *Server {
+	localURL := opts.OllamaURL
+	localProvider := "ollama"
+	var backend localBackend
+	if opts.LMStudioURL != nil {
+		localURL = opts.LMStudioURL
+		localProvider = "lmstudio"
+		backend = lmstudioBackend{client: lmstudio.New(opts.LMStudioURL)}
+	} else {
+		backend = ollamaBackend{client: ollama.New(opts.OllamaURL)}
+	}
 	s := &Server{
-		mux:          http.NewServeMux(),
-		ollama:       ollama.New(opts.OllamaURL),
-		batchModel:   opts.BatchModel,
-		noThinking:   opts.NoBatchThinking,
-		keys:         opts.Keys,
-		anthropicURL: opts.AnthropicURL,
-		anthropicKey: opts.AnthropicKey,
-		forwardLogin: opts.ForwardClaudeLogin,
-		logger:       opts.Logger,
-		usage:        opts.Usage,
+		mux:           http.NewServeMux(),
+		localBackend:  backend,
+		localProvider: localProvider,
+		batchModel:    opts.BatchModel,
+		noThinking:    opts.NoBatchThinking,
+		keys:          opts.Keys,
+		anthropicURL:  opts.AnthropicURL,
+		anthropicKey:  opts.AnthropicKey,
+		forwardLogin:  opts.ForwardClaudeLogin,
+		logger:        opts.Logger,
+		usage:         opts.Usage,
 
 		openRouterModels: opts.OpenRouterModels,
 		openRouterURL:    opts.OpenRouterURL,
@@ -160,20 +174,20 @@ func New(opts Options) *Server {
 		geminiKey:        opts.GeminiKey,
 		planModel:        opts.PlanModel,
 	}
-	s.batch = &localModel{name: opts.BatchModel, ollama: s.ollama}
+	s.batch = &localModel{name: opts.BatchModel, backend: s.localBackend}
 	s.maxWait = opts.MaxWait
 	if len(opts.OpenRouterModels) > 0 {
 		s.openRouterPrices = prices.NewOpenRouter(opts.OpenRouterURL)
 	}
 	s.anthropic = s.newProxy(opts.AnthropicURL, "anthropic")
-	// Ollama never needs the app's credentials, so they stop here.
-	s.local = s.newProxy(opts.OllamaURL, "ollama/"+opts.BatchModel, "Authorization", "X-Api-Key", "Cookie")
+	// Local runtimes never need the app's credentials, so they stop here.
+	s.local = s.newProxy(localURL, localProvider+"/"+opts.BatchModel, "Authorization", "X-Api-Key", "Cookie")
 
 	if opts.FastModel != "" {
 		s.fast = &fastModel{
-			localModel: localModel{name: opts.FastModel, ollama: s.ollama},
+			localModel: localModel{name: opts.FastModel, backend: s.localBackend},
 			maxWait:    opts.MaxWait,
-			url:        opts.OllamaURL.JoinPath("/v1/messages"),
+			url:        localURL.JoinPath("/v1/messages"),
 		}
 	}
 
@@ -266,7 +280,7 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, appRequest{app: app, body: body, requested: model})
+		s.sendToLocal(w, r, appRequest{app: app, body: body, requested: model})
 	case model == router.AutoModel:
 		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
 	case isClaudeModel(model):
@@ -316,7 +330,7 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 	}
 	switch {
 	case model == router.BatchModel:
-		s.sendToOllama(w, r, appRequest{app: app, body: body, requested: model})
+		s.sendToLocal(w, r, appRequest{app: app, body: body, requested: model})
 	case model == router.AutoModel:
 		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
 	case slices.Contains(s.openRouterModels, model):
@@ -351,10 +365,10 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App
 		s.logger.Info("Local model skipped", "role", router.RoleFast, "model", s.fast.name, "reason", err, "after", elapsed)
 		return false
 	}
-	s.logger.Info("Request answered", "role", router.RoleFast, "by", "ollama", "model", s.fast.name, "took", elapsed)
-	defer s.record(usage.Record{Time: start, App: app.Name, Requested: model, Model: s.fast.name, Provider: "ollama"}, meterReply(reply), nil)
+	s.logger.Info("Request answered", "role", router.RoleFast, "by", s.localProvider, "model", s.fast.name, "took", elapsed)
+	defer s.record(usage.Record{Time: start, App: app.Name, Requested: model, Model: s.fast.name, Provider: s.localProvider}, meterReply(reply), nil)
 	w.Header().Set("Content-Type", reply.contentType)
-	w.Header().Set(destinationHeader, "ollama/"+s.fast.name)
+	w.Header().Set(destinationHeader, s.localProvider+"/"+s.fast.name)
 	if _, err := w.Write(reply.body); err != nil {
 		s.logger.Info("App disconnected before the reply was sent", "error", err)
 	}
@@ -365,7 +379,12 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App
 // logged, because apps often report it as a problem with signing in.
 func (s *Server) refuseCloud(w http.ResponseWriter, r *http.Request, app keys.App, model string) {
 	s.logger.Warn("Refused a cloud model", "app", app.Name, "model", model, "reason", "app is local-only")
-	writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only and %q is a cloud model, available: %s", app.Name, model, router.BatchModel))
+	message := fmt.Sprintf("app %q is local-only and %q is a cloud model", app.Name, model)
+	// Local-only apps can't use LM Studio either, so don't suggest its model.
+	if s.localProvider != "lmstudio" {
+		message += ", available: " + router.BatchModel
+	}
+	writeError(w, r, http.StatusForbidden, message)
 }
 
 // sendToAnthropic forwards a request as received, except that Orca's own API key
@@ -402,17 +421,23 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 	s.forward(w, r, s.anthropic, usage.Record{App: app.Name, Requested: model, Model: model, Provider: "anthropic"})
 }
 
-// sendToOllama sends a request to the batch model, after checking that the
-// whole prompt fits. Ollama would otherwise cut it short without saying so.
-func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, req appRequest) {
+// sendToLocal sends a request to the batch model, after checking that the
+// whole prompt fits. Ollama would otherwise cut it short without saying so. LM
+// Studio may run models on another device, so local-only apps can't use it.
+func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequest) {
+	if s.localProvider == "lmstudio" && !req.app.AllowCloud {
+		s.logger.Warn("Refused a local model on LM Studio", "app", req.app.Name, "model", s.batchModel, "reason", "LM Studio may run models on another device")
+		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only, and LM Studio may run %q on another device, use Ollama for this app", req.app.Name, s.batchModel))
+		return
+	}
 	s.localRequests.Add(1)
 	defer s.localRequests.Add(-1)
-	// Measuring unloads the model, so wait for it to end. It can't start again
-	// while this request counts.
+	// Measuring unloads the model on Ollama, so wait for it to end. It can't
+	// start again while this request counts.
 	s.measuring.RLock()
 	s.measuring.RUnlock()
 
-	contextTokens, err := s.ollama.ContextLength(r.Context(), s.batchModel)
+	info, err := s.localBackend.ContextLength(r.Context(), s.batchModel)
 	if r.Context().Err() != nil {
 		return // the app disconnected, so nobody is waiting for a reply
 	}
@@ -426,19 +451,23 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, req appReq
 		return
 	}
 	promptTokens := estimatedTokens(req.body)
-	maxTokens := router.LocalModel{ContextTokens: contextTokens}.MaxPromptTokens()
+	maxTokens := router.LocalModel{ContextTokens: info.contextTokens}.MaxPromptTokens()
 	if promptTokens > maxTokens {
 		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("prompt is too long: about %d tokens > %d maximum", promptTokens, maxTokens))
 		return
 	}
 
-	body, err := withModel(req.body, s.batchModel)
+	target := s.batchModel
+	if info.id != "" {
+		target = info.id
+	}
+	body, err := withModel(req.body, target)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.translated {
-		body, err = withOutputLimit(body, contextTokens-promptTokens)
+		body, err = withOutputLimit(body, info.contextTokens-promptTokens)
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error())
 			return
@@ -454,9 +483,9 @@ func (s *Server) sendToOllama(w http.ResponseWriter, r *http.Request, req appReq
 		}
 	}
 	setBody(r, body)
-	s.logger.Info("Routing request", "app", req.app.Name, "path", r.URL.Path, "to", "ollama", "model", s.batchModel, "estimated_tokens", promptTokens)
+	s.logger.Info("Routing request", "app", req.app.Name, "path", r.URL.Path, "to", s.localProvider, "model", s.batchModel, "estimated_tokens", promptTokens)
 	r.Header.Del("Accept-Encoding") // so that Orca can read the reply
-	s.forward(w, r, s.local, usage.Record{App: req.app.Name, Requested: req.requested, Model: s.batchModel, Provider: "ollama"})
+	s.forward(w, r, s.local, usage.Record{App: req.app.Name, Requested: req.requested, Model: s.batchModel, Provider: s.localProvider})
 }
 
 // newProxy returns a proxy that forwards requests to target, leaving out the

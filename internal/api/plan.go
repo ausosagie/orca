@@ -39,7 +39,7 @@ func (s *Server) planWithOpenRouter(w http.ResponseWriter, r *http.Request, req 
 		s.sendToOpenRouter(w, r, planReq, s.planModel)
 	}, func(w http.ResponseWriter, r *http.Request) {
 		if s.planModel == s.openRouterModels[0] {
-			s.sendToOllama(w, r, req) // serveAuto could try the plan model again
+			s.sendToLocal(w, r, req) // serveAuto could try the plan model again
 			return
 		}
 		s.serveAuto(w, r, req)

@@ -1,6 +1,6 @@
 # Orca
 
-Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com)) or in the cloud (Anthropic, Google or [OpenRouter](https://openrouter.ai)).
+Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com), or [LM Studio](docs/apps.md#lm-studio)) or in the cloud (Anthropic, Google or [OpenRouter](https://openrouter.ai)).
 
 It works with Claude Code, OpenClaw, the Antigravity CLI, and other apps that use the Anthropic, OpenAI or Gemini API and let you change its address.
 

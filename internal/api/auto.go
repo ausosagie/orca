@@ -19,7 +19,7 @@ import (
 // that fails before replying.
 func (s *Server) serveAuto(w http.ResponseWriter, r *http.Request, req appRequest) {
 	sendLocal := func(w http.ResponseWriter, r *http.Request) {
-		s.sendToOllama(w, r, req)
+		s.sendToLocal(w, r, req)
 	}
 	if !req.app.AllowCloud || req.app.Name == "" || s.openRouterKey == "" || s.ledger == nil || len(s.openRouterModels) == 0 {
 		sendLocal(w, r)
@@ -61,16 +61,19 @@ const (
 // checkAuto decides how a request uses the local model, and says why.
 func (s *Server) checkAuto(ctx context.Context, app keys.App, body []byte) (use localUse, reason string) {
 	tokens := estimatedTokens(body)
-	// Ollama answers this right away, unless something is wrong with it.
+	// The local backend answers this right away, unless something is wrong with it.
 	stateCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	m, err := s.batch.state(stateCtx, s.localRequests.Load() > 0)
+	m, _, err := s.batch.state(stateCtx, s.localRequests.Load() > 0)
 	if err != nil {
 		return localNever, err.Error()
 	}
 	if m.TokensPerSecond <= 0 {
-		s.measureBatch(ctx)
+		s.measureBatch(ctx, false)
 		return localBackup, "local model's speed is not known yet"
+	}
+	if m.LoadTimeUnknown {
+		s.measureBatch(ctx, true) // which also loads it, or it would never be chosen again
 	}
 	if err := m.CheckFit(tokens); err != nil {
 		return localNever, err.Error()
@@ -94,13 +97,14 @@ func (s *Server) checkAuto(ctx context.Context, app keys.App, body []byte) (use 
 
 // measureBatch times the batch model in the background, unless a local model is in
 // use. It takes at most two minutes. It isn't done when Orca starts, because the
-// model can take up a lot of memory.
-func (s *Server) measureBatch(ctx context.Context) {
+// model can take up a lot of memory. needLoadTime says whether the load time is needed
+// too, and not only the speed.
+func (s *Server) measureBatch(ctx context.Context, needLoadTime bool) {
 	if !s.measuring.TryLock() {
 		return
 	}
 	// Another request may have finished measuring since the caller checked.
-	if !s.batch.needsMeasuring() || !s.localRequests.CompareAndSwap(0, 1) {
+	if !s.batch.needsMeasuring(needLoadTime) || !s.localRequests.CompareAndSwap(0, 1) {
 		s.measuring.Unlock()
 		return
 	}
@@ -111,7 +115,7 @@ func (s *Server) measureBatch(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
 		if err := s.batch.measure(ctx); err != nil {
-			s.logger.Error("Could not measure the batch model, so orca/auto uses it only as a backup", "error", err)
+			s.logger.Error("Could not measure the batch model, so orca/auto may use it only as a backup", "error", err)
 		}
 	}()
 }

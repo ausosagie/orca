@@ -38,7 +38,7 @@ orca keys delete antigravity
 ```
 
 - Orca shows a key once and stores only its hash.
-- With `-local_only`, Orca refuses that app's requests for cloud models.
+- With `-local_only`, Orca refuses that app's requests for cloud models. With [LM Studio](#lm-studio), it refuses all of them.
 - Until you create the first key, any app on this device can use Orca. After that, every app needs a key.
 
 An app can send its key as its normal API key, or in an `X-Orca-Key` header if it also has its own credential for Anthropic. Orca removes the key before passing a request on.
@@ -66,7 +66,7 @@ An app that asks for `orca/auto`, in either API format, leaves the choice to Orc
 
 | Situation | Orca uses |
 |---|---|
-| The app has a local-only key or no Orca key | The local model, always |
+| The app has a local-only key or no Orca key | The local model, always. With [LM Studio](#lm-studio), local-only keys are refused |
 | The Antigravity CLI is making a plan, and you set a [`plan_model`](#a-stronger-model-for-plans) | That model |
 | OpenRouter isn't set up | The local model |
 | The local model can start answering within `max_wait` | The local model |
@@ -75,7 +75,7 @@ An app that asks for `orca/auto`, in either API format, leaves the choice to Orc
 
 - **A conversation stays with its model** until it no longer fits, because another model would have to read all of it again. Orca forgets this after an hour without requests, or when it restarts.
 - **OpenRouter answers the first requests after a start**, while Orca measures the local model. That loads the model, which can take a lot of memory.
-- **You can't tell beforehand where a request goes.** For private work, use `orca/batch` or a local-only key.
+- **You can't tell beforehand where a request goes.** For private work, use `orca/batch` or a local-only key, with Ollama. [LM Studio](#lm-studio) may run a model on another device.
 - **Claude isn't one of the choices yet.** Don't put a Claude model first in `openrouter_models` either: it might reject a conversation that a local model started, because of the local model's thinking.
 
 `orca status` shows which models answered.
@@ -315,7 +315,7 @@ It can be a Gemini model, or one of your `openrouter_models`, including a free o
 - **Every plan uses it**, also a simple one. For small changes, don't use plan mode.
 - **A small plan cost about $0.08** with Hydrogen, in 3 requests. Orca sets aside about $0.60 while each one runs.
 - **If the plan model fails or would pass a spending limit, `orca/auto` makes its usual choice.** The plan can then come from a weaker model. `orca status` and Orca's log show which one answered.
-- **Plans go to the cloud, even if the local model could make them.** An app with a local-only key still uses only the local model.
+- **Plans go to the cloud, even if the local model could make them.** An app with a local-only key still uses only the local model, or none with [LM Studio](#lm-studio).
 - **`"thinkingLevel"` in `agy`'s settings applies to Gemini plan models.** Other models decide for themselves how much to think.
 - **Comment on a plan before you type anything outside plan mode.** Orca takes such a message as the end of planning, so later comments go to the usual choice.
 - **Only you can ask for a plan.** Agents that `agy` starts by itself use the usual choice.
@@ -384,7 +384,7 @@ if (-not (Test-Path "$HOME\.openclaw")) { "Set up OpenClaw first" } else {
           { id: "claude-opus-5-5", name: "Claude through Orca", contextWindow: 200000, maxTokens: 8000, input: ["text", "image"] },
         ],
       },
-      // Background jobs, answered on this device.
+      // Background jobs, answered on this device by Ollama.
       orcalocal: {
         baseUrl: "http://127.0.0.1:4141/v1",
         api: "openai-completions",
@@ -410,3 +410,23 @@ openclaw automations create "0 7 * * *" "Write a one-line reminder to review tod
 - **Turn off tools and use the light context.** They make up most of OpenClaw's prompt, and small local models use tools badly. See the timings in [findings.md](findings.md#openclaw).
 - **Keep `--fallbacks=` on private jobs,** with nothing after the `=`. Windows PowerShell would drop an empty `""`. Orca keeps a local-only key's requests on this device, but it can't stop OpenClaw from retrying with another provider.
 - **On Windows, choose OpenClaw's native gateway.** One that runs in WSL can't reach Orca by default.
+
+## LM Studio
+
+Orca can use [LM Studio](https://lmstudio.ai) instead of Ollama for local models. Start LM Studio's local server, then set `lmstudio_url` and your model keys in `orca.yaml` (and restart Orca):
+
+```yaml
+lmstudio_url: http://127.0.0.1:1234
+batch_model: meta/muse-glimmer-1.5
+fast_model: liquid/lfm2.5-1.2b
+```
+
+- **Set either `ollama_url` or `lmstudio_url`,** not both. `lmstudio_url` must point to this device, without `/v1` at the end.
+- **`batch_model` is required.** There is no default model for LM Studio.
+- **Turn off "Require Authentication"** in LM Studio's server settings, because Orca can't send its token.
+- **Prompts may leave this device.** With LM Link, LM Studio can run a model on a linked device, and Orca can't tell. So Orca refuses local-only keys, and `orca status` counts these requests separately. Other apps' prompts can leave this device through `orca/batch`, `orca/auto` and `fast_model`. Use Ollama for private work.
+- **Orca uses a model as you loaded it,** and doesn't unload it. If several copies are loaded, it uses the one with the largest context. If none is, it loads one with LM Studio's settings for that model, which then stays loaded.
+- **`fast_model` works best if Orca loads it.** If it was already loaded when Orca started and is unloaded later, Claude answers the side requests until it is loaded again. The same happens if it takes longer than `max_wait` to load.
+- **Wait for a model that you load yourself.** Until it is ready, LM Studio reports a context size that isn't the real one, and Orca may refuse a long prompt that would fit.
+
+This was tested with the server in LM Studio Bionic 1.2.8 on a Mac, with a small model. LM Link, and `orca/auto` with a real OpenRouter model, were not.

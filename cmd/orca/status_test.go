@@ -190,6 +190,53 @@ func TestStatusErrors(t *testing.T) {
 	}
 }
 
+func TestStatusShowsLMStudioSeparately(t *testing.T) {
+	const (
+		here     = "Answered on this device: "
+		lmStudio = "Answered by LM Studio, on this device or one linked to it: "
+	)
+	tests := []struct {
+		name      string
+		providers []string // "x failed" is a request that x didn't answer
+		want      []string
+		dontWant  string
+	}{
+		{name: "only_lmstudio", providers: []string{"lmstudio"}, want: []string{lmStudio + "1 of 1 requests (100%)"}, dontWant: here},
+		{
+			name:      "both",
+			providers: []string{"lmstudio", "ollama", "ollama", "anthropic"},
+			want:      []string{here + "2 of 4 requests (50%)", lmStudio + "1 of 4 requests (25%)"},
+		},
+		{name: "failed", providers: []string{"lmstudio", "lmstudio failed"}, want: []string{lmStudio + "1 of 1 requests (100%)"}, dontWant: here},
+		{name: "neither", providers: []string{"anthropic"}, want: []string{here + "0 of 1 requests (0%)"}, dontWant: lmStudio},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := usage.NewLog(usageDir(dir))
+			for _, provider := range test.providers {
+				provider, failed := strings.CutSuffix(provider, " failed")
+				r := usage.Record{Time: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC), App: "app", Model: "m", Provider: provider, Status: 200}
+				if failed {
+					r.Status = 502
+				}
+				if err := log.Add(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := runStatus(t, "-config_dir="+dir, "-port="+unusedPort, "-month=2026-12")
+			for _, want := range test.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("status printed:\n%s\nwant it to contain %q", got, want)
+				}
+			}
+			if test.dontWant != "" && strings.Contains(got, test.dontWant) {
+				t.Errorf("status printed:\n%s\nwant it not to contain %q", got, test.dontWant)
+			}
+		})
+	}
+}
+
 func TestFormatCount(t *testing.T) {
 	tests := []struct {
 		n    int64

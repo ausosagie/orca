@@ -13,35 +13,124 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ausosagie/orca/internal/lmstudio"
 	"github.com/ausosagie/orca/internal/ollama"
 	"github.com/ausosagie/orca/internal/router"
 )
+
+// localSpeed is how quickly a local model gets ready to reply.
+type localSpeed struct {
+	tokensPerSecond float64 // prompt reading speed, or 0 if not measured yet
+	loadTime        time.Duration
+	loadTimeKnown   bool // false if the model was already loaded when it was measured
+}
+
+// localModelInfo describes a loaded local model.
+type localModelInfo struct {
+	id            string // what to call it in requests, or "" for its configured name
+	contextTokens int
+}
+
+// localBackend is a program that runs models, such as Ollama.
+type localBackend interface {
+	// ContextLength loads the model first if it isn't loaded, which can take minutes.
+	ContextLength(ctx context.Context, model string) (localModelInfo, error)
+	// LoadedContextLength reports false if the model isn't loaded. It answers quickly.
+	LoadedContextLength(ctx context.Context, model string) (info localModelInfo, ok bool, err error)
+	// MeasureSpeed may load the model, or load it again.
+	MeasureSpeed(ctx context.Context, model string) (localSpeed, error)
+	// loadsForRequests reports whether a request makes the backend load the model
+	// with the context length that was measured, even if it is loaded with another
+	// one. If not, Orca must load the model and use it as it is.
+	loadsForRequests() bool
+}
+
+type ollamaBackend struct {
+	client *ollama.Client
+}
+
+func (b ollamaBackend) ContextLength(ctx context.Context, model string) (localModelInfo, error) {
+	length, err := b.client.ContextLength(ctx, model)
+	if err != nil {
+		return localModelInfo{}, err
+	}
+	return localModelInfo{contextTokens: length}, nil
+}
+
+func (b ollamaBackend) LoadedContextLength(ctx context.Context, model string) (localModelInfo, bool, error) {
+	length, ok, err := b.client.LoadedContextLength(ctx, model)
+	if err != nil || !ok {
+		return localModelInfo{}, ok, err
+	}
+	return localModelInfo{contextTokens: length}, true, nil
+}
+
+func (b ollamaBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
+	speed, err := b.client.MeasureSpeed(ctx, model)
+	if err != nil {
+		return localSpeed{}, err
+	}
+	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime, loadTimeKnown: true}, nil
+}
+
+func (b ollamaBackend) loadsForRequests() bool { return true }
+
+type lmstudioBackend struct {
+	client *lmstudio.Client
+}
+
+func (b lmstudioBackend) ContextLength(ctx context.Context, model string) (localModelInfo, error) {
+	inst, err := b.client.EnsureLoaded(ctx, model)
+	if err != nil {
+		return localModelInfo{}, err
+	}
+	return localModelInfo{id: inst.ID, contextTokens: inst.ContextLength}, nil
+}
+
+func (b lmstudioBackend) LoadedContextLength(ctx context.Context, model string) (localModelInfo, bool, error) {
+	inst, ok, err := b.client.LoadedInstance(ctx, model)
+	if err != nil || !ok {
+		return localModelInfo{}, ok, err
+	}
+	return localModelInfo{id: inst.ID, contextTokens: inst.ContextLength}, true, nil
+}
+
+func (b lmstudioBackend) MeasureSpeed(ctx context.Context, model string) (localSpeed, error) {
+	speed, err := b.client.MeasureSpeed(ctx, model)
+	if err != nil {
+		return localSpeed{}, err
+	}
+	return localSpeed{tokensPerSecond: speed.TokensPerSecond, loadTime: speed.LoadTime, loadTimeKnown: speed.LoadTime > 0}, nil
+}
+
+func (b lmstudioBackend) loadsForRequests() bool { return false }
 
 // fastModel is a local model that answers small side requests, with Claude as
 // the backup.
 type fastModel struct {
 	localModel
 	maxWait time.Duration
-	url     *url.URL // Ollama's Anthropic-format endpoint
+	url     *url.URL // local server's Anthropic-format endpoint
 }
 
-// localModel is an Ollama model whose speed can be measured.
+// localModel is a local model whose speed can be measured.
 type localModel struct {
-	name   string
-	ollama *ollama.Client
+	name    string
+	backend localBackend
 
 	mu            sync.Mutex // guards the fields below
-	speed         ollama.Speed
+	speed         localSpeed
 	contextTokens int
 	retryAt       time.Time // when to measure again after a failure
 }
 
-// needsMeasuring reports whether the speed is unknown and it is time to try. Each
-// try reloads the model, so one that fails isn't repeated right away.
-func (l *localModel) needsMeasuring() bool {
+// needsMeasuring reports whether the speed is unknown, or the load time if that is
+// needed, and it is time to try. A try can load the model, so one that fails isn't
+// repeated right away.
+func (l *localModel) needsMeasuring(needLoadTime bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.speed.TokensPerSecond <= 0 && !time.Now().Before(l.retryAt)
+	return (l.speed.tokensPerSecond <= 0 || (needLoadTime && !l.speed.loadTimeKnown)) && !time.Now().Before(l.retryAt)
 }
 
 const measureRetryDelay = 5 * time.Minute
@@ -49,10 +138,10 @@ const measureRetryDelay = 5 * time.Minute
 // measure finds out how fast the model is on this device. Until it succeeds,
 // the model isn't used.
 func (l *localModel) measure(ctx context.Context) error {
-	speed, err := l.ollama.MeasureSpeed(ctx, l.name)
-	var contextTokens int
+	speed, err := l.backend.MeasureSpeed(ctx, l.name)
+	var info localModelInfo
 	if err == nil {
-		contextTokens, err = l.ollama.ContextLength(ctx, l.name)
+		info, err = l.backend.ContextLength(ctx, l.name)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -61,31 +150,38 @@ func (l *localModel) measure(ctx context.Context) error {
 		return err
 	}
 	l.speed = speed
-	l.contextTokens = contextTokens
+	l.contextTokens = info.contextTokens
 	return nil
 }
 
-// state returns what is known about the model right now.
-func (l *localModel) state(ctx context.Context, busy bool) (router.LocalModel, error) {
+// state returns what is known about the model right now. target is what to call the
+// loaded copy in requests, or "" if none can be used or it goes by its configured
+// name.
+func (l *localModel) state(ctx context.Context, busy bool) (m router.LocalModel, target string, err error) {
 	l.mu.Lock()
-	m := router.LocalModel{
+	speed := l.speed
+	m = router.LocalModel{
 		ContextTokens:   l.contextTokens,
-		TokensPerSecond: l.speed.TokensPerSecond,
-		LoadTime:        l.speed.LoadTime,
+		TokensPerSecond: speed.tokensPerSecond,
+		LoadTime:        speed.loadTime,
 		Busy:            busy,
 	}
 	l.mu.Unlock()
 
-	contextTokens, loaded, err := l.ollama.LoadedContextLength(ctx, l.name)
+	info, loaded, err := l.backend.LoadedContextLength(ctx, l.name)
 	if err != nil {
-		return router.LocalModel{}, err
+		return router.LocalModel{}, "", err
 	}
-	// If another app loaded the model with a different context, Ollama reloads it
-	// for Orca's request.
-	if loaded && contextTokens == m.ContextTokens {
-		m.LoadTime = 0
+	if !loaded {
+		m.LoadTimeUnknown = !speed.loadTimeKnown
+		return m, "", nil
 	}
-	return m, nil
+	if info.contextTokens != m.ContextTokens && l.backend.loadsForRequests() {
+		return m, "", nil // another app loaded it, so it is loaded again for Orca's request
+	}
+	m.ContextTokens = info.contextTokens
+	m.LoadTime = 0
+	return m, info.id, nil
 }
 
 // localClient reports a redirect as a failure instead of following it, because the
@@ -108,15 +204,29 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 	ctx, cancel := context.WithTimeout(ctx, f.maxWait)
 	defer cancel()
 
-	m, err := f.state(ctx, busy)
+	m, target, err := f.state(ctx, busy)
 	if err != nil {
 		return nil, err
 	}
 	if err := m.CheckFast(req, f.maxWait); err != nil {
 		return nil, err
 	}
-
-	localBody, err := withModel(body, f.name)
+	if target == "" {
+		target = f.name
+		if !f.backend.loadsForRequests() {
+			// The model isn't loaded, and may get another context than last time.
+			info, err := f.backend.ContextLength(ctx, f.name)
+			if err != nil {
+				return nil, err
+			}
+			m.ContextTokens = info.contextTokens
+			if err := m.CheckFit(req.Tokens); err != nil {
+				return nil, err
+			}
+			target = info.id
+		}
+	}
+	localBody, err := withModel(body, target)
 	if err != nil {
 		return nil, err
 	}
@@ -148,8 +258,8 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 }
 
 // check returns an error if the reply is incomplete, or isn't in the format
-// that the request asks for. Ollama accepts a request for a format but doesn't
-// enforce it.
+// that the request asks for. Local runtimes can accept a request for a format
+// without enforcing it.
 func (lr *localReply) check(request []byte) error {
 	// The errors are logged, so they must not quote the request or the reply.
 	// That includes errors from encoding/json, which quote what they read.
