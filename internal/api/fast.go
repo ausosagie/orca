@@ -136,7 +136,8 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 		return nil, fmt.Errorf("read local reply: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("local model returned %s", resp.Status)
+		// The server chooses the text of the status, so only the number is used.
+		return nil, fmt.Errorf("local model returned status %d", resp.StatusCode)
 	}
 
 	reply := &localReply{contentType: resp.Header.Get("Content-Type"), body: replyBody}
@@ -150,6 +151,8 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 // that the request asks for. Ollama accepts a request for a format but doesn't
 // enforce it.
 func (lr *localReply) check(request []byte) error {
+	// The errors are logged, so they must not quote the request or the reply.
+	// That includes errors from encoding/json, which quote what they read.
 	parse := parseMessage
 	if strings.HasPrefix(lr.contentType, "text/event-stream") {
 		parse = parseStream
@@ -158,8 +161,12 @@ func (lr *localReply) check(request []byte) error {
 	if err != nil {
 		return err
 	}
-	if stopReason != "end_turn" {
+	switch stopReason {
+	case "end_turn":
+	case "max_tokens", "stop_sequence", "tool_use":
 		return fmt.Errorf("it stopped early with reason %q", stopReason)
+	default:
+		return errors.New("it stopped early") // an unknown reason could be any text
 	}
 	if strings.TrimSpace(text) == "" {
 		return errors.New("it is empty")
@@ -175,7 +182,7 @@ func (lr *localReply) check(request []byte) error {
 		} `json:"output_config"`
 	}
 	if err := json.Unmarshal(request, &req); err != nil {
-		return err
+		return errors.New("the requested format can't be read")
 	}
 	format := req.OutputConfig.Format
 	if format == nil {
@@ -185,11 +192,11 @@ func (lr *localReply) check(request []byte) error {
 	// JSON. It doesn't check the type of each value.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &fields); err != nil {
-		return fmt.Errorf("it is not a JSON object: %w", err)
+		return errors.New("it is not a JSON object")
 	}
 	for _, name := range format.Schema.Required {
 		if _, ok := fields[name]; !ok {
-			return fmt.Errorf("it has no %q field", name)
+			return errors.New("it lacks a required field")
 		}
 	}
 	return nil
@@ -204,7 +211,7 @@ func parseMessage(body []byte) (text, stopReason string, err error) {
 		StopReason string `json:"stop_reason"`
 	}
 	if err := json.Unmarshal(body, &message); err != nil {
-		return "", "", err
+		return "", "", errors.New("it is not a valid message")
 	}
 	var b strings.Builder
 	for _, block := range message.Content {
@@ -230,7 +237,7 @@ func parseStream(body []byte) (text, stopReason string, err error) {
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
-			return "", "", err
+			return "", "", errors.New("the stream has an event that is not valid")
 		}
 		switch event.Type {
 		case "content_block_delta":

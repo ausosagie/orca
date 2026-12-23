@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,12 +41,18 @@ data: {"type":"message_stop"}
 // returns its address.
 func startFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait time.Duration) string {
 	t.Helper()
+	return startLoggingFastOrca(t, anthropic, ollama, maxWait, slog.New(slog.DiscardHandler))
+}
+
+// startLoggingFastOrca is startFastOrca with a log that the test can read.
+func startLoggingFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait time.Duration, logger *slog.Logger) string {
+	t.Helper()
 	orca := New(Options{
 		AnthropicURL:       anthropic.url,
 		OllamaURL:          ollama.url,
 		BatchModel:         "local",
 		Keys:               newKeyStore(t),
-		Logger:             slog.New(slog.DiscardHandler),
+		Logger:             logger,
 		ForwardClaudeLogin: true,
 		FastModel:          "local",
 		MaxWait:            maxWait,
@@ -218,6 +225,80 @@ func TestFastRequestFallsBackToClaude(t *testing.T) {
 			}
 			if requests[0].body != test.body {
 				t.Errorf("Anthropic received body %s, want %s", requests[0].body, test.body)
+			}
+		})
+	}
+}
+
+func TestSkippedLocalReplyIsNotLogged(t *testing.T) {
+	const private = "PRIVATE"
+	// text returns a complete reply from the local model with this text.
+	text := func(s string) string {
+		return `{"content":[{"type":"text","text":` + strconv.Quote(s) + `}],"stop_reason":"end_turn"}`
+	}
+	tests := []struct {
+		name        string
+		body        string
+		status      int // from the local model
+		contentType string
+		reply       string
+		wantReason  string
+	}{
+		{
+			name:       "missing_field",
+			body:       `{"model":"claude-sonnet-5-6","output_config":{"format":{"schema":{"required":["PRIVATE_FIELD"]}}}}`,
+			reply:      text(`{}`),
+			wantReason: "it lacks a required field",
+		},
+		{
+			name:       "unreadable_format",
+			body:       `{"model":"claude-sonnet-5-6","output_config":{"format":{"schema":{"required":"PRIVATE"}}}}`,
+			reply:      text(`{}`),
+			wantReason: "the requested format can't be read",
+		},
+		// Go's JSON errors quote the character that they stop at.
+		{name: "text_is_not_json", body: titleRequest, reply: text("~"), wantReason: "it is not a JSON object"},
+		{name: "reply_is_not_json", body: titleRequest, reply: "~", wantReason: "it is not a valid message"},
+		{name: "stream_is_not_json", body: titleRequest, contentType: "text/event-stream", reply: "data: ~\n\n", wantReason: "an event that is not valid"},
+		{
+			name:        "stream_ends_early",
+			body:        titleRequest,
+			contentType: "text/event-stream",
+			reply:       `data: {"type":"content_block_delta","delta":{"text":"PRIVATE"}}` + "\n\n",
+			wantReason:  "the stream ended early",
+		},
+		{
+			name:       "output_limit",
+			body:       titleRequest,
+			reply:      `{"content":[{"type":"text","text":"PRIVATE"}],"stop_reason":"max_tokens"}`,
+			wantReason: "max_tokens",
+		},
+		{
+			name:       "unknown_stop_reason",
+			body:       titleRequest,
+			reply:      `{"content":[{"type":"text","text":"PRIVATE"}],"stop_reason":"PRIVATE_STOP"}`,
+			wantReason: "it stopped early",
+		},
+		{name: "error_status", body: titleRequest, status: http.StatusInternalServerError, reply: "PRIVATE", wantReason: "status 500"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			anthropic, ollama := newFakeProvider(t), newFakeProvider(t)
+			ollama.status, ollama.reply = test.status, test.reply
+			if test.contentType != "" {
+				ollama.contentType = test.contentType
+			}
+			logs := new(logBuffer)
+			orca := startLoggingFastOrca(t, anthropic, ollama, 5*time.Second, slog.New(slog.NewTextHandler(logs, nil)))
+
+			post(t, orca+"/v1/messages", test.body, map[string]string{classHeader: "auxiliary"})
+
+			got := logs.String()
+			if !strings.Contains(got, "Local model skipped") || !strings.Contains(got, test.wantReason) {
+				t.Errorf("Log = %q, want the local model skipped because %q", got, test.wantReason)
+			}
+			if strings.Contains(got, private) || strings.Contains(got, "~") {
+				t.Errorf("Log = %q, want nothing from the request or reply in it", got)
 			}
 		})
 	}

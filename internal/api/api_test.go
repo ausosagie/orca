@@ -29,6 +29,7 @@ type received struct {
 type fakeProvider struct {
 	url         *url.URL
 	contentType string
+	status      int // 200 if 0
 	reply       string
 	delay       time.Duration // time to wait before replying
 
@@ -62,6 +63,9 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 			return // Orca stopped waiting
 		}
 		w.Header().Set("Content-Type", p.contentType)
+		if p.status != 0 {
+			w.WriteHeader(p.status)
+		}
 		writeReply(t, w, p.reply)
 	}))
 	t.Cleanup(server.Close)
