@@ -174,3 +174,17 @@ func TestIsCloudModel(t *testing.T) {
 		}
 	}
 }
+
+func TestFullName(t *testing.T) {
+	for name, want := range map[string]string{
+		"llama3.1":                             "llama3.1:latest",
+		" Llama3.1:Latest":                     "llama3.1:latest",
+		"gemma4:26b":                           "gemma4:26b",
+		"registry.ollama.ai/library/gemma4:1b": "gemma4:1b",
+		"localhost:5000/maker/model":           "localhost:5000/maker/model:latest",
+	} {
+		if got := FullName(name); got != want {
+			t.Errorf("FullName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

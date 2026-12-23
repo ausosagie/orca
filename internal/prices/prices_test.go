@@ -326,3 +326,78 @@ func TestPerMillion(t *testing.T) {
 		}
 	}
 }
+
+func TestContextSizes(t *testing.T) {
+	for name, want := range map[string]int{"claude-opus-5-6": 1_000_000, "claude-haiku-4-5-20251001": 200_000, "claude-opus-4-5": 200_000} {
+		model, ok := ClaudeModel(name)
+		if got := model.Rates().Context; !ok || got != want {
+			t.Errorf("Context of %s = %d, found %t, want %d", name, got, ok, want)
+		}
+	}
+	for name, model := range geminiModels {
+		if got := model.Rates().Context; got != 1_048_576 {
+			t.Errorf("Context of %s = %d, want 1048576", name, got)
+		}
+	}
+}
+
+func TestLikely(t *testing.T) {
+	rates := Rates{Prompt: 2, Input: 50, Output: 3, Request: 7}
+	if got, want := rates.Likely(10), 7+10*2+1000*3.0; !isClose(got, want) {
+		t.Errorf("%+v.Likely(10) = %v, want %v", rates, got, want)
+	}
+}
+
+func TestFailedLookupIsNotAnUnknownPrice(t *testing.T) {
+	address, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewOpenRouter(address).Rates(t.Context(), "maker/model"); !errors.Is(err, ErrLookup) {
+		t.Errorf("Rates without a connection = %v, want ErrLookup", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"data":[{"id":"maker/other"}]}`) // a failure shows up as ErrLookup
+	}))
+	defer server.Close()
+	if address, err = url.Parse(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewOpenRouter(address).Rates(t.Context(), "maker/model"); err == nil || errors.Is(err, ErrLookup) {
+		t.Errorf("Rates of a model that isn't listed = %v, want another error than ErrLookup", err)
+	}
+}
+
+// A request can try several models, and must not wait for the same failure each time.
+func TestSlowFailureIsNotRepeated(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			time.Sleep(slowLookup)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, `{"data":[`+fakeModel("a/plain", `"text"`, `{"prompt":"0.1","completion":"0.2"}`, 100)+`]}`) // the client notices if this fails
+	}))
+	defer server.Close()
+	address, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := NewOpenRouter(address)
+	now := time.Now()
+	o.now = func() time.Time { return now }
+	for range 3 {
+		if _, err := o.Rates(t.Context(), "a/plain"); !errors.Is(err, ErrLookup) {
+			t.Errorf("Rates = %v, want ErrLookup", err)
+		}
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("OpenRouter received %d requests, want 1", n)
+	}
+	now = now.Add(retryDelay + time.Second)
+	if _, err := o.Rates(t.Context(), "a/plain"); err != nil {
+		t.Errorf("Rates after a pause: %v", err)
+	}
+}

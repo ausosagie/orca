@@ -11,6 +11,11 @@ type Gemini struct {
 // geminiCacheWrite is the price of storing input, relative to reading it.
 const geminiCacheWrite = 1.25
 
+// geminiContext is the context size of every model in geminiModels, from their pages
+// at https://ai.google.dev/gemini-api/docs/models on 2026-12-22. For Gemini 3 models
+// it is the limit for the prompt alone.
+const geminiContext = 1_048_576
+
 // geminiModels has the paid prices from
 // https://ai.google.dev/gemini-api/docs/pricing on 2026-12-22. Google has no API
 // for them, so new models must be added here.
@@ -47,7 +52,7 @@ func (g Gemini) newInput() float64 {
 // Rates returns the highest prices that can apply to g. MaxOutput isn't set,
 // because Orca only pays for requests that say how much output they want.
 func (g Gemini) Rates() Rates {
-	return Rates{Prompt: g.input * perToken, Input: g.newInput() * perToken, Output: g.output * perToken}
+	return Rates{Prompt: g.input * perToken, Input: g.newInput() * perToken, Output: g.output * perToken, Context: geminiContext}
 }
 
 // GeminiUsage is what Google reports about a finished request.

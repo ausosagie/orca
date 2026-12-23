@@ -1,16 +1,25 @@
 package prices
 
-import "regexp"
+import (
+	"cmp"
+	"regexp"
+)
 
 // Claude has Anthropic's prices for one Claude model, in US dollars for a million
 // tokens.
 type Claude struct {
 	input, output, cacheRead float64
+	context                  int // in tokens, or 0 for claudeContext
 	// Prompts with more than longPrompt tokens cost longFactor times as much. If
 	// longPrompt is 0, all prompts cost the same.
 	longPrompt int
 	longFactor float64
 }
+
+// claudeContext is the context size of all models that don't have their own in
+// claudeModels. The sizes are from
+// https://platform.claude.com/docs/en/models/overview on 2026-12-22.
+const claudeContext = 1_000_000
 
 const (
 	cacheWrite5m = 1.25 // price of storing input for 5 minutes, relative to reading it
@@ -31,13 +40,13 @@ var claudeModels = map[string]Claude{
 	"claude-opus-4-8":   {input: 5, output: 25, cacheRead: 0.50},
 	"claude-opus-4-7":   {input: 5, output: 25, cacheRead: 0.50},
 	"claude-opus-4-6":   {input: 5, output: 25, cacheRead: 0.50},
-	"claude-opus-4-5":   {input: 5, output: 25, cacheRead: 0.50},
+	"claude-opus-4-5":   {input: 5, output: 25, cacheRead: 0.50, context: 200_000},
 	"claude-sonnet-5-6": {input: 2, output: 10, cacheRead: 0.10},
 	"claude-sonnet-5-5": {input: 2, output: 10, cacheRead: 0.10},
 	"claude-sonnet-5":   {input: 2, output: 10, cacheRead: 0.20},
 	"claude-sonnet-4-6": {input: 3, output: 15, cacheRead: 0.30},
 	"claude-haiku-5-5":  {input: 0.10, output: 0.50, cacheRead: 0.01, longPrompt: 100_000, longFactor: 5},
-	"claude-haiku-4-5":  {input: 1, output: 5, cacheRead: 0.10},
+	"claude-haiku-4-5":  {input: 1, output: 5, cacheRead: 0.10, context: 200_000},
 }
 
 // releaseDate ends the full name of some models, such as
@@ -57,7 +66,12 @@ func (c Claude) Rates() Rates {
 	if c.longPrompt > 0 {
 		factor *= c.longFactor
 	}
-	return Rates{Prompt: c.input * factor, Input: c.input * cacheWrite1h * factor, Output: c.output * factor}
+	return Rates{
+		Prompt:  c.input * factor,
+		Input:   c.input * cacheWrite1h * factor,
+		Output:  c.output * factor,
+		Context: cmp.Or(c.context, claudeContext),
+	}
 }
 
 // ClaudeUsage is what Anthropic reports about a finished request.

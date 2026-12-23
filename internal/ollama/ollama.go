@@ -25,6 +25,12 @@ func New(baseURL *url.URL) *Client {
 	return &Client{baseURL: baseURL, http: &http.Client{}}
 }
 
+// FullName returns a model's name in the form in which two names of the same model are
+// equal. Ollama ignores case, and reads a name without a tag as ":latest".
+func FullName(model string) string {
+	return listedName(strings.ToLower(strings.TrimSpace(model)))
+}
+
 // IsCloudModel reports whether a model's name says that Ollama runs it on its own
 // cloud service, as in "gemma4:cloud" or "gpt-oss:120b-cloud".
 func IsCloudModel(model string) bool {

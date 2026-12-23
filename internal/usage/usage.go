@@ -1,5 +1,5 @@
-// Package usage keeps a record of the requests that Orca sent to models. It has
-// no text from prompts or replies in it.
+// Package usage keeps a record of the requests that Orca sent to models, and of how
+// it chose those models. It has no text from prompts or replies in it.
 package usage
 
 import (
@@ -45,8 +45,8 @@ type Tokens struct {
 // MonthFormat is the time layout of the months that Read accepts.
 const MonthFormat = "2006-01"
 
-// Log adds records to files in a directory, one for each month in UTC. It is safe
-// for concurrent use.
+// Log adds records and choices to files in a directory, one of each for each month
+// in UTC. It is safe for concurrent use.
 type Log struct {
 	dir string
 	mu  sync.Mutex // keeps lines whole
@@ -61,7 +61,12 @@ func NewLog(dir string) *Log {
 func (l *Log) Add(r Record) error {
 	r.Time = r.Time.UTC()
 	r.Requested, r.Model = shorten(r.Requested), shorten(r.Model)
-	line, err := json.Marshal(r)
+	return l.add(monthPath(l.dir, r.Time.Format(MonthFormat)), r)
+}
+
+// add saves a value as one line of the file at path.
+func (l *Log) add(path string, value any) error {
+	line, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
@@ -71,7 +76,7 @@ func (l *Log) Add(r Record) error {
 		return err
 	}
 	// Opening the file each time lets the user delete it while Orca is running.
-	f, err := os.OpenFile(monthPath(l.dir, r.Time.Format(MonthFormat)), os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
@@ -111,10 +116,15 @@ func shorten(name string) string {
 // It leaves out lines that it can't read, and returns how many there are. A
 // month without a file has no records.
 func Read(dir, month string) (records []Record, unreadable int, err error) {
+	return read[Record](dir, month, monthPath)
+}
+
+// read returns the lines of a month's file, which path names.
+func read[T any](dir, month string, path func(dir, month string) string) (values []T, unreadable int, err error) {
 	if _, err := time.Parse(MonthFormat, month); err != nil {
 		return nil, 0, fmt.Errorf("%q is not a month, want one such as 2026-12", month)
 	}
-	f, err := os.Open(monthPath(dir, month))
+	f, err := os.Open(path(dir, month))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, 0, nil
 	}
@@ -126,15 +136,15 @@ func Read(dir, month string) (records []Record, unreadable int, err error) {
 	for {
 		line, err := lines.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
-			var r Record
-			if json.Unmarshal(line, &r) == nil {
-				records = append(records, r)
+			var value T
+			if json.Unmarshal(line, &value) == nil {
+				values = append(values, value)
 			} else {
 				unreadable++
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return records, unreadable, nil
+			return values, unreadable, nil
 		}
 		if err != nil {
 			return nil, 0, err

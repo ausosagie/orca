@@ -16,6 +16,14 @@ import (
 // maxAge is how long OpenRouter's prices are used before asking again.
 const maxAge = time.Hour
 
+// A lookup that took slowLookup or longer and failed isn't repeated for retryDelay.
+// Without this, a request that tries several models could wait for the same failure
+// once for each. A quick failure costs little to repeat, and may be over already.
+const (
+	slowLookup = time.Second
+	retryDelay = 5 * time.Second
+)
+
 // OpenRouter looks up the prices that OpenRouter publishes. It is safe for
 // concurrent use.
 type OpenRouter struct {
@@ -26,6 +34,7 @@ type OpenRouter struct {
 	mu     sync.Mutex // guards the fields below
 	latest *lookup    // the last one that worked, or nil
 	next   *lookup    // the one that is running, or nil
+	failed *lookup    // the last one, if it was slow and failed, or nil
 }
 
 // lookup is one request for the list of models. Everyone who needs the list
@@ -78,12 +87,17 @@ type openRouterPrices struct {
 	Request      string `json:"request"`
 }
 
+// ErrLookup means that OpenRouter's list of prices couldn't be read, which says
+// nothing about the model.
+var ErrLookup = errors.New("look up OpenRouter's prices")
+
 // Rates returns the highest prices that can apply to a model. It returns an error
-// if they are unknown, or if the model can reply with more than text.
+// if they are unknown, or if the model can reply with more than text. The error is
+// ErrLookup if that isn't known either.
 func (o *OpenRouter) Rates(ctx context.Context, model string) (Rates, error) {
 	models, err := o.list(ctx)
 	if err != nil {
-		return Rates{}, fmt.Errorf("look up OpenRouter's prices: %w", err)
+		return Rates{}, fmt.Errorf("%w: %w", ErrLookup, err)
 	}
 	m, ok := models[model]
 	if !ok {
@@ -99,6 +113,10 @@ func (o *OpenRouter) list(ctx context.Context) (map[string]openRouterModel, erro
 	if o.latest != nil && o.now().Sub(o.latest.fetched) <= maxAge {
 		defer o.mu.Unlock()
 		return o.latest.models, nil
+	}
+	if o.failed != nil && o.now().Sub(o.failed.fetched) <= retryDelay {
+		defer o.mu.Unlock()
+		return nil, o.failed.err
 	}
 	l := o.next
 	if l == nil {
@@ -120,12 +138,18 @@ func (o *OpenRouter) list(ctx context.Context) (map[string]openRouterModel, erro
 
 // run does a lookup and shares the result.
 func (o *OpenRouter) run(ctx context.Context, l *lookup) {
+	start := time.Now()
 	l.models, l.err = o.fetch(ctx)
+	isSlow := time.Since(start) >= slowLookup
 	l.fetched = o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if l.err == nil {
+	o.failed = nil
+	switch {
+	case l.err == nil:
 		o.latest = l
+	case isSlow:
+		o.failed = l
 	}
 	o.next = nil
 	close(l.done)

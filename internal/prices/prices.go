@@ -16,6 +16,13 @@ type Rates struct {
 	Context   int     // most input and output tokens together, or 0 if unknown
 }
 
+// Likely estimates what a request costs, to compare models with each other. How long
+// the reply will be isn't known, so this takes the same length for each model.
+func (r Rates) Likely(inputTokens int) float64 {
+	const outputTokens = 1000
+	return r.Request + r.Prompt*float64(inputTokens) + r.Output*outputTokens
+}
+
 // Highest returns the most a request can cost.
 func (r Rates) Highest(inputTokens, outputTokens int) float64 {
 	return r.Request + r.Input*float64(inputTokens) + r.Output*float64(outputTokens)
