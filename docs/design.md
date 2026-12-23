@@ -1,65 +1,102 @@
 # Orca design
 
-Orca is a self-hosted server that makes many models, on your own devices and in the cloud, look like one. Apps connect as they would to Ollama or Anthropic, and Orca picks the model for each request.
+Orca is a self-hosted server that makes many models, on your own devices and in the cloud, look like one. Apps connect as they would to Anthropic, OpenAI or Google and ask for `orca`. The user chooses which models are in the pool and what matters most, and Orca picks the model for each request.
 
 **Status:** Phase 1 (one device). Measurements go in `findings.md`.
 
-**Terms:** a *node* is a device offering models. An *app* is anything sending requests. One device can be both.
+**Terms:** the *pool* is the list of models that Orca may choose from. A *tier* says how capable a model is: `low`, `medium`, `high` or `max`. An *app* is anything that sends requests.
 
 ## Goals
 
 - Work with existing apps, without changes to them.
+- Let apps ask for one model, `orca`, and only hint at how capable it must be.
 - Save money by default, with other strategies available.
 - Serve coding agents (Claude Code first), OpenClaw, and background batch jobs.
 - Keep an app's requests on local devices when its key says so.
 - Become easy enough for non-technical people to run.
 
-**Not in v1:** splitting one request across models, running an agent loop, or pooling strangers' devices. A node can read every prompt it runs and could falsify answers, so nodes must be trusted.
+**Not planned:** splitting one request across models, running an agent loop, or pooling strangers' devices. A device can read every prompt it runs and could falsify answers, so it must be trusted.
 
 ## What shaped the design
 
 1. **Reading long prompts is the bottleneck.** On an M4 MacBook Air (32GB), llama3.1 8B took 10 s to read 2K tokens, 48 s for 8K and 120 s for 16K. Coding sessions often pass 40K. Routing therefore uses predicted wait, not just "local is free".
-2. **Claude Code already signals its phase.** Its `opusplan` setting requests Opus in plan mode and Sonnet when executing. Optional gateway hint headers label each request's type. v1 needs no AI classifier.
+2. **Claude Code already signals its phase.** Its `opusplan` setting requests Opus in plan mode and Sonnet when executing. Optional gateway hint headers label each request's type. Choosing a tier therefore needs no AI classifier.
 3. **LLM APIs are stateless.** Apps resend the whole conversation each time, so Orca can change models between requests. The new model must then read everything again, so switches should be rare.
 
 ## Architecture
 
 ```
-Apps                     Orca server                         Nodes (dial out to server)
+Apps                       Orca                                      Models
 Claude Code ──/v1/messages──────────┐
-Scripts ──/v1/chat/completions──> identify → classify → filter → score ──> node: Ollama
-                                    │                               ├──> node: Ollama
-                         usage, budgets, decision log               └──> Anthropic / OpenRouter
+Scripts ──/v1/chat/completions──────┼─> need → filter → rank → send ──┬─> Ollama or LM Studio
+Antigravity CLI ──/v1beta/models──┘       │                           └─> Google / OpenRouter
+                                      usage, spending, choices
 ```
 
-- **One Go binary:** `orca serve` and `orca node`. A single device can run both.
-- **Nodes dial out over gRPC with TLS** (Phase 2). Nodes need no open ports, and Ollama stays bound to localhost. Apps always use plain HTTP and never see gRPC.
-  - `Connect`: a long-lived control stream for capabilities, heartbeats, load and job announcements.
-  - `RunJob`: one stream per job, opened by the node, so each request has its own cancellation and flow control.
-- **Joining:** `orca node join <code>`. The code holds the address, a one-time token and the server's certificate fingerprint.
+Requests for Claude with the app's own credential skip all of this and go to Anthropic.
+
+- **One Go program:** `orca serve`, on 127.0.0.1 only.
 - **API formats:** a request is forwarded as it is if the model accepts the app's format. Otherwise Orca translates it, as described [below](#translating-between-api-formats).
-- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and `usage/` for one line about each request, in a file for each month. SQLite may replace the last one when there are several devices.
+- **Storage:** `orca.yaml` for settings, `keys.json` for app keys (hashes only), `spending.json` for what each app spent in a month, and `usage/` for one line about each request and one about each choice, in files for each month.
 
-## How a request is routed
+## How Orca picks a model
 
-1. **Identify** the app from its Orca key: strategy, local-only flag, budget.
-2. **Classify** the role. First match wins:
-   - explicit override (`orca/plan`, `orca/execute`, `orca/fast`, `orca/batch`, or an `X-Orca-Role` header)
-   - Claude Code hint headers
-   - requested model: Opus → plan, others → execute. An app that asks for Haiku gets Haiku, unless its settings later allow a local model instead
-   - the app's default role
-3. **Filter** out models that break a hard rule: privacy, tool or vision support, context size, node health, budget, or the role's minimum quality tier.
-4. **Score** the rest by strategy: `economy` (default), `quality`, `fast` or `local`. Economy picks the cheapest option whose predicted wait is under the app's limit (15 s by default for interactive use).
-5. **Stay put.** A session keeps its model unless the phase changes, the model fails, or the conversation no longer fits.
-6. **Fall back** to another local node, then to cloud within the budget, then return a clear error. This only happens before the first byte is sent.
+```yaml
+strategy: economy            # default for all apps
+models:                      # the pool
+  - {name: "gemma4:26b-a4b-it-qat", provider: ollama, tier: low}
+  - {name: deepseek/deepseek-v4.1-flash-1214, provider: openrouter, tier: medium}
+  - {name: gemini-4-hydrogen, provider: gemini, tier: high}
+apps:                        # optional, by the name of the app's key
+  openclaw: {tier: medium, strategy: economy}
+```
 
-**Predicted wait** = queue + model load + (prompt tokens − cached tokens) ÷ reading speed at that prompt size. A short benchmark gives the starting values, and real requests keep them current.
+The providers are `ollama` and `lmstudio` for local models, and `openrouter` and `gemini` for cloud models. Ollama and LM Studio can't be used together yet.
 
-### Built so far
+The user gives every model its tier. Orca doesn't guess, because a wrong guess would quietly give weak answers.
 
-`orca/auto` chooses between the batch model and one OpenRouter model, by privacy, prompt size, predicted wait and whether the local model is busy. A conversation keeps its model, and the other model is the fallback. Roles, strategies and Claude aren't part of that choice yet, with one exception.
+### What a model name means
 
-**Planning in the Antigravity CLI** can have its own model, `plan_model`. Orca recognizes it by the `/plan` that `agy` puts before the user's message, so it needs no memory of the phase. All requests that belong to one message go the same way, and a comment on a plan goes the same way as the plan. Approving a plan starts a new message, so the model changes there. Agents that a script in `agy` starts can't ask for a plan: a model may have written their prompts, and the plan model can cost money. If the plan model fails before it replies, `orca/auto` makes its usual choice.
+A name is a hint about what the app needs, not an order for one model.
+
+| App asks for | Orca reads it as |
+|---|---|
+| `orca`, or `orca/auto` | The app's own tier, or medium |
+| `orca/low`, `orca/medium`, `orca/high`, `orca/max` | At least that tier |
+| `orca/batch` | Low, always with a local model, however long it takes |
+| `orca` or `orca/auto`, while the Antigravity CLI is planning | At least high |
+| A Claude model, without a credential for Anthropic | Haiku is low, Sonnet medium, Opus high and Fable max |
+| A cloud model in the pool | At least that model's tier |
+| A local model in the pool | At least that model's tier, with a local model |
+| A Claude model, with the app's own credential, such as a sign-in | That model. The request is passed through untouched |
+| Anything else | Nothing. The request is refused |
+
+- **A tier is a minimum.** If no model meets it, Orca refuses the request with a clear error. It never uses a weaker one instead.
+- **A hint can't widen access.** It never gets around a local-only key, a spending limit or the pool.
+- **LM Studio may run a model on a device linked to this one**, and Orca can't tell. So its models count as local for price and speed, but local-only apps can't use them.
+- **Orca's own Anthropic key is an exception for now.** Claude can't be in the pool yet, so if Orca has a key for Anthropic, that key still pays for the Claude model that an app names in Anthropic's format.
+
+### The choice
+
+1. **Filter.** Leave out models that break a rule: below the tier, in the cloud when the request must stay here, no provider key or spending limit, an API format that can't be used, or a prompt that is too long.
+2. **Rank** the rest by strategy:
+   - `economy`: the cheapest that can start within `max_wait`. Local models cost nothing. Slower ones come last.
+   - `local`: any local model that the prompt fits, even a slow one, then the cloud by price.
+   - `quality`: the highest tier, then as in `economy`.
+
+   If two models are equal, a local one comes first, then the one that is listed first.
+3. **Stay put.** A conversation keeps its model for each tier, so planning and working can use different ones. Another model would have to read everything again. After a failure it moves to the model that replied, unless that one is too slow. Claude Code sends the IDs of its session and agent, and other conversations are recognized by how they begin. A choice made before a price or speed is known isn't kept, if knowing it could change the choice.
+4. **Try in order** until a model replies. Only models that passed the filter are tried, so a fallback never goes below the tier. This stops once the app has received anything.
+5. **Refuse** if none is left. The app gets the reason without the names of models, and `orca explain` has the details.
+
+**Predicted wait** = model load + prompt tokens ÷ reading speed. Orca measures the speed once it could change a choice, and a local model that is busy counts as too slow. Speeds of cloud models aren't known, so a `fast` strategy has to wait.
+
+**Prices** only rank models here. Before paying, Orca checks the price again and sets the highest possible cost aside.
+
+### Planning
+
+- **The Antigravity CLI** puts `/plan` before the user's message in plan mode, so Orca needs no memory of the phase. All requests that belong to one message go the same way, and a comment on a plan goes the same way as the plan. Approving a plan starts a new message, so the tier changes there. Agents that a script in `agy` starts can't ask for a plan: a model may have written their prompts, and a high tier can cost money.
+- **Claude Code** names one model for planning and another for working, with its `opusplan` setting. Those names are hints like any others.
 
 ### Translating between API formats
 
@@ -67,9 +104,11 @@ Orca has one internal format, Anthropic's Messages, and translates every other f
 
 | App's format | Forwarded as it is to | Translated for |
 |---|---|---|
-| Anthropic | Anthropic, Ollama, OpenRouter | |
-| OpenAI | Ollama, OpenRouter | |
-| Gemini | Google | Ollama, OpenRouter |
+| Anthropic | Anthropic, Ollama, LM Studio, OpenRouter | |
+| OpenAI | Ollama, LM Studio, OpenRouter | |
+| Gemini | Google | Ollama, LM Studio, OpenRouter |
+
+Google's own API therefore only takes part in the choice for apps that use Gemini's format. Other apps can use a Gemini model through OpenRouter.
 
 Each format has two halves, built only when something needs them:
 
@@ -80,9 +119,9 @@ A translated request then goes through the same code as any other in Anthropic's
 
 ### Room for a classifier
 
-Routing starts with fixed rules based on the app, request size, tools and Claude Code's labels. A classifier may later help with step 2, by judging whether a request is easy enough for a cheaper model. It could be a small local model, or a hosted one such as [Jev](https://typesafe.ai). Not built yet.
+The tier comes from fixed rules: the name that the app asks for, its settings, and whether it is planning. A classifier may later help with that, by judging whether a request is easy enough for a cheaper model. It could be a small local model, or a hosted one such as [Jev](https://typesafe.ai). Not built yet.
 
-- **It only advises.** It returns a role and how confident it is. The filters in step 3 still apply, so it can't get around privacy, budgets or context size.
+- **It only advises.** It returns a tier and how confident it is. The filter still applies, so it can't get around privacy, budgets or context size.
 - **It is optional.** If it is off, slow, unsure or failing, the rules decide.
 - **A hosted one is off by default**, because it sees part of each prompt. It is never used for local-only apps, and its cost counts towards the spending limits.
 - **It decides once for each task**, not for each request. After a switch, the new model must read the whole conversation again, which can cost more than it saves.
@@ -90,13 +129,33 @@ Routing starts with fixed rules based on the app, request size, tools and Claude
 
 RouteLLM was considered too. Its last change was in August 2024, its recommended router needs OpenAI for embeddings, and it would add a Python service.
 
+## Several devices
+
+The direction for later. Nothing of this is built, and it gets its own plan.
+
+Each computer runs the same Orca. Apps talk to the Orca on their own device, which picks a model and sends the request straight to the device that has it.
+
+- **Another Orca is one more provider in `models`**, with an address and an Orca key. This needs no new dependency.
+- **Each Orca reports its models'** tier, context size, speed and load. The device that runs the model makes the final check that the prompt fits.
+- **One device that is always on can offer the cloud models**, so that keys and spending stay in one place. Phones use it as their way in.
+- **`local_only` keeps meaning *this device***, unless the user widens it to their own devices.
+- **A request from another Orca is never passed on to a third.**
+- **How the devices connect is still open.** Tailscale Serve is the first candidate, because Orca could keep listening only on 127.0.0.1.
+
+These choices leave room for sharing with other people later:
+
+- Every caller, app or Orca, has its own key, and permissions belong to the key.
+- Devices tell each other only about models, never about apps, requests or other devices.
+- No device needs to see all requests.
+- Every provider takes part in the choice in the same way, so a new kind doesn't change how Orca picks.
+
 ## Tools
 
 | Kind | Who runs it | What Orca does |
 |---|---|---|
 | App tools (file edits, shell) | The app | Passes everything through, and routes only to models that support tools. Checks local models' calls against the tool's schema |
 | Provider tools (Anthropic web search) | The provider | Sends the request to that provider. A local-only key gets a clear error |
-| Device tools | The node | Later: one MCP endpoint combining tools from all nodes, enabled per tool and per app key |
+| Device tools | The device | Later: one MCP endpoint combining tools from all devices, enabled per tool and per app key |
 
 ## Rules that must hold
 
@@ -108,7 +167,9 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 - Mark reasoning blocks from local models, and remove them consistently before sending history to Claude.
 - Give local tool calls Anthropic-compatible IDs, so a session can return to Claude.
 - Check the runtime's real context size, and never route a prompt that would be cut off.
-- Never send a local-only app's request to the cloud, even when every node is down. Refuse to send it to LM Studio too, which may run a model on another device without saying so.
+- Never send a local-only app's request to the cloud, whatever model it asks for, and even when every local model is down. Refuse to send it to LM Studio too, which may run a model on another device without saying so.
+- Never answer with a model below the tier that the request needs. Refuse it instead, also after a failure. Only Claude Code's small side requests can go to a weaker model, if the user sets `fast_model`.
+- Never use a model that isn't in the pool, except when an app pays for Claude itself, or names a Claude model that Orca's own Anthropic key pays for.
 - Refuse a model name Orca doesn't recognize. A mistyped local model must not send a private prompt to the cloud.
 - Refuse requests when a check can't be completed, such as when the app key file is damaged. A lost setting must mean less access, not more.
 - Never store or log text from prompts and replies.
@@ -123,8 +184,8 @@ RouteLLM was considered too. Its last change was in August 2024, its recommended
 | Phase | Outcome |
 |---|---|
 | 0 | Risky assumptions tested with throwaway code, since removed |
-| 1 | MVP on one device: both APIs, routing, wait prediction, queue, fallback, budgets, CLI |
-| 2 | Multiple devices over gRPC |
-| 3 | Warm handoffs (the local model reads the conversation in the background before taking over), more strategies and runtimes |
-| 4 | Web UI, network discovery, installers, Ollama's own API |
-| Later | Device tools over MCP, Tailscale access, OpenAI Responses API, [AI classifier](#room-for-a-classifier), job splitting |
+| 1 | One device: three API formats, keys, spending limits, and a pool with tiers and strategies |
+| 2 | Claude Code through the pool, with Claude as one of its models |
+| 3 | [Several devices](#several-devices) |
+| 4 | Web UI, installers, and access for people who don't use a terminal |
+| Later | Warm handoffs (a local model reads the conversation in the background before taking over), a queue for local requests, device tools over MCP, OpenAI Responses API, [AI classifier](#room-for-a-classifier) |
