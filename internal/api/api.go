@@ -4,11 +4,14 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,6 +39,8 @@ const (
 	destinationHeader = "X-Orca-Destination"
 	// classHeader is Claude Code's label for the kind of request.
 	classHeader = "X-Claude-Code-Request-Class"
+	// sideClass is the label of small side requests, such as naming a session.
+	sideClass = "auxiliary"
 	// keyHeader carries an app's Orca key when the app also sends a credential
 	// for the provider. movePathKey puts a key from the address here too.
 	keyHeader = "X-Orca-Key"
@@ -50,47 +55,49 @@ const (
 	HealthReply = "Orca is running\n"
 )
 
-// Options configures a Server. AnthropicURL, BatchModel, Keys and Logger are
-// required, along with either OllamaURL or LMStudioURL.
+// Options configures a Server. AnthropicURL, Models, Keys and Logger are required,
+// along with either OllamaURL or LMStudioURL.
 type Options struct {
 	AnthropicURL *url.URL
 	OllamaURL    *url.URL
 	LMStudioURL  *url.URL // uses LM Studio instead of Ollama when set
-	BatchModel   string   // local model that serves orca/batch
 	Keys         *keys.Store
 	Logger       *slog.Logger
 
-	// NoBatchThinking asks the local backend not to let BatchModel think before
-	// it answers requests that don't use tools, whatever the app asks for. Some
-	// models always think. Otherwise the app or the model decides.
-	NoBatchThinking bool
+	// Models is the pool. Apps can't use any others, except Claude models that they
+	// pay for themselves or that AnthropicKey pays for. Each has its own name.
+	// Local ones must have the provider whose address is set.
+	Models []router.Model
+	// Strategy is what matters most when several models can answer. If it is empty, it
+	// is router.Economy.
+	Strategy router.Strategy
+	// Apps has preferences by the name of an app's key.
+	Apps map[string]router.Preference
+
+	// NoLocalThinking asks the local program not to let models in the pool think before they
+	// answer requests that don't use tools, whatever the app asks for. Some models
+	// always think. Otherwise the app or the model decides.
+	NoLocalThinking bool
 
 	// AnthropicKey is Orca's own API key. It pays for requests from apps that
 	// have an Orca key and send no credential for Anthropic.
 	AnthropicKey string
 
-	// OpenRouterModels are the only OpenRouter models that apps may use, and
-	// orca/auto uses the first one. If there are any, OpenRouterURL is required.
-	// OpenRouterKey pays for them.
-	OpenRouterModels []string
-	OpenRouterURL    *url.URL
-	OpenRouterKey    string
+	// OpenRouterKey pays for the models from OpenRouter in Models. If there are any,
+	// OpenRouterURL is required.
+	OpenRouterURL *url.URL
+	OpenRouterKey string
 
-	// GeminiKey pays for requests in Gemini's format, which are sent to GeminiURL.
-	// If it is set, GeminiURL is required.
+	// GeminiKey pays for the models from Google in Models, which only take requests in
+	// Gemini's format. If it is set, GeminiURL is required.
 	GeminiURL *url.URL
 	GeminiKey string
-
-	// PlanModel answers requests for orca/auto in Gemini's format that are part of
-	// making a plan. It is a Gemini model whose price is known, or one of
-	// OpenRouterModels. If it is empty, planning is like any other work.
-	PlanModel string
 
 	// Ledger limits what Orca's own keys may spend. If it is nil, they may not
 	// spend anything.
 	Ledger *spending.Ledger
 
-	// Usage keeps a record of requests. If it is nil, there is none.
+	// Usage keeps a record of requests and choices. If it is nil, there is none.
 	Usage *usage.Log
 
 	// ForwardClaudeLogin allows requests signed in with a Claude account, and
@@ -101,7 +108,7 @@ type Options struct {
 	// FastModel is a local model that answers Claude Code's side requests,
 	// such as naming a session, when it can do so within MaxWait. Claude answers
 	// the rest. If FastModel is empty or MaxWait is zero, Claude answers them all.
-	// MaxWait also limits when orca/auto chooses BatchModel.
+	// MaxWait also decides whether a local model in Models counts as being in time.
 	FastModel string
 	MaxWait   time.Duration
 }
@@ -109,13 +116,12 @@ type Options struct {
 // Server is an http.Handler that routes requests to models. It is safe for
 // concurrent use.
 type Server struct {
-	mux           *http.ServeMux
-	anthropic     *httputil.ReverseProxy
-	local         *httputil.ReverseProxy
-	localBackend  localBackend
-	localProvider string // "ollama" or "lmstudio"
-	batchModel    string
-	noThinking    bool // applies to batchModel, for requests that don't use tools
+	mux          *http.ServeMux
+	anthropic    *httputil.ReverseProxy
+	localURL     *url.URL
+	localBackend localBackend
+	// localProvider is router.Ollama or router.LMStudio.
+	localProvider string
 	keys          *keys.Store
 	anthropicURL  *url.URL
 	anthropicKey  string
@@ -123,19 +129,22 @@ type Server struct {
 	logger        *slog.Logger
 	usage         *usage.Log // nil if nothing is recorded
 
-	openRouterModels []string
+	pool       []router.Model
+	local      map[string]*localModel // the ones in pool, by name
+	strategy   router.Strategy
+	apps       map[string]router.Preference
+	noThinking bool // applies to local, for requests that don't use tools
+
 	openRouterURL    *url.URL
 	openRouterKey    string
-	openRouterPrices *prices.OpenRouter // nil if openRouterModels is empty
+	openRouterPrices *prices.OpenRouter // nil if there are no such models
 	ledger           *spending.Ledger   // nil if Orca may not spend anything
 	geminiURL        *url.URL
 	geminiKey        string
-	planModel        string // empty if planning is like any other work
 
-	batch         *localModel  // the batch model, measured once orca/auto needs it
-	measuring     sync.RWMutex // locked while the batch model is measured
+	measuring     sync.RWMutex // locked while a model in local is measured
 	maxWait       time.Duration
-	conversations conversations // that use orca/auto
+	conversations conversations // that leave the choice of model to Orca
 
 	fast          *fastModel   // nil if side requests always go to Claude
 	localRequests atomic.Int32 // requests that local models are working on
@@ -144,21 +153,20 @@ type Server struct {
 // New returns a Server configured by opts.
 func New(opts Options) *Server {
 	localURL := opts.OllamaURL
-	localProvider := "ollama"
+	localProvider := router.Ollama
 	var backend localBackend
 	if opts.LMStudioURL != nil {
 		localURL = opts.LMStudioURL
-		localProvider = "lmstudio"
+		localProvider = router.LMStudio
 		backend = lmstudioBackend{client: lmstudio.New(opts.LMStudioURL)}
 	} else {
 		backend = ollamaBackend{client: ollama.New(opts.OllamaURL)}
 	}
 	s := &Server{
 		mux:           http.NewServeMux(),
+		localURL:      localURL,
 		localBackend:  backend,
 		localProvider: localProvider,
-		batchModel:    opts.BatchModel,
-		noThinking:    opts.NoBatchThinking,
 		keys:          opts.Keys,
 		anthropicURL:  opts.AnthropicURL,
 		anthropicKey:  opts.AnthropicKey,
@@ -166,22 +174,30 @@ func New(opts Options) *Server {
 		logger:        opts.Logger,
 		usage:         opts.Usage,
 
-		openRouterModels: opts.OpenRouterModels,
-		openRouterURL:    opts.OpenRouterURL,
-		openRouterKey:    opts.OpenRouterKey,
-		ledger:           opts.Ledger,
-		geminiURL:        opts.GeminiURL,
-		geminiKey:        opts.GeminiKey,
-		planModel:        opts.PlanModel,
+		pool:       opts.Models,
+		local:      make(map[string]*localModel),
+		strategy:   opts.Strategy,
+		apps:       opts.Apps,
+		noThinking: opts.NoLocalThinking,
+		maxWait:    opts.MaxWait,
+
+		openRouterURL: opts.OpenRouterURL,
+		openRouterKey: opts.OpenRouterKey,
+		ledger:        opts.Ledger,
+		geminiURL:     opts.GeminiURL,
+		geminiKey:     opts.GeminiKey,
 	}
-	s.batch = &localModel{name: opts.BatchModel, backend: s.localBackend}
-	s.maxWait = opts.MaxWait
-	if len(opts.OpenRouterModels) > 0 {
-		s.openRouterPrices = prices.NewOpenRouter(opts.OpenRouterURL)
+	for _, m := range opts.Models {
+		switch m.Provider {
+		case router.Ollama, router.LMStudio:
+			s.local[m.Name] = &localModel{name: m.Name, backend: s.localBackend}
+		case router.OpenRouter:
+			if s.openRouterPrices == nil {
+				s.openRouterPrices = prices.NewOpenRouter(opts.OpenRouterURL)
+			}
+		}
 	}
 	s.anthropic = s.newProxy(opts.AnthropicURL, "anthropic")
-	// Local runtimes never need the app's credentials, so they stop here.
-	s.local = s.newProxy(localURL, localProvider+"/"+opts.BatchModel, "Authorization", "X-Api-Key", "Cookie")
 
 	if opts.FastModel != "" {
 		s.fast = &fastModel{
@@ -195,6 +211,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("POST "+countTokensPath, s.identified(s.serveCountTokens))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.identified(s.serveChatCompletions))
 	s.mux.HandleFunc("POST /v1beta/models/{call...}", s.identified(s.serveGemini))
+	s.mux.HandleFunc("GET /v1/models", s.identified(serveModels))
 	s.mux.HandleFunc("GET "+HealthPath, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, HealthReply) // fails only if nobody is waiting for it
 	})
@@ -203,12 +220,12 @@ func New(opts Options) *Server {
 
 // MeasureLocalModels times the fast model, if there is one, which can take several
 // seconds. The Server works before and during the call, but doesn't use the fast
-// model until it succeeds. The batch model is timed when orca/auto first needs it.
+// model until it succeeds. Models in the pool are timed when a choice first needs it.
 func (s *Server) MeasureLocalModels(ctx context.Context) error {
 	if s.fast == nil {
 		return nil
 	}
-	s.localRequests.Add(1) // or the batch model could be timed together with it
+	s.localRequests.Add(1) // or another model could be timed together with it
 	defer s.localRequests.Add(-1)
 	return s.fast.measure(ctx)
 }
@@ -278,28 +295,75 @@ func (s *Server) serveMessages(w http.ResponseWriter, r *http.Request, app keys.
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	switch {
-	case model == router.BatchModel:
-		s.sendToLocal(w, r, appRequest{app: app, body: body, requested: model})
-	case model == router.AutoModel:
-		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
-	case isClaudeModel(model):
-		if !app.AllowCloud {
-			s.refuseCloud(w, r, app, model)
-			return
-		}
-		if s.answerFast(w, r, app, body, model) {
-			return
-		}
-		if r.Context().Err() != nil {
-			return // the app disconnected, so nobody is waiting for a reply
-		}
-		s.sendToAnthropic(w, r, app, body, model)
-	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, appRequest{app: app, body: body, requested: model}, model)
-	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, s.availableModels("Claude models", router.AutoModel, router.BatchModel)))
+	if !s.wantsClaude(r.Header, app, model) {
+		s.serveFromPool(w, r, appRequest{app: app, body: body, requested: model})
+		return
 	}
+	if !app.AllowCloud {
+		s.refuseCloud(w, r, app, model)
+		return
+	}
+	if s.answerFast(w, r, app, body, model) {
+		return
+	}
+	if r.Context().Err() != nil {
+		return // the app disconnected, so nobody is waiting for a reply
+	}
+	s.sendToAnthropic(w, r, app, body, model)
+}
+
+// serveFromPool handles a request in Anthropic's or OpenAI's format that leaves the
+// choice of model to Orca.
+func (s *Server) serveFromPool(w http.ResponseWriter, r *http.Request, req appRequest) {
+	need, ok := s.readNeed(req.app, req.requested)
+	if !ok {
+		writeUnknownModel(w, r, req.requested)
+		return
+	}
+	s.servePool(w, r, poolRequest{
+		app:       req.app,
+		requested: req.requested,
+		need:      need,
+		body:      req.body,
+		checkFormat: func(provider string) error {
+			if provider == router.Gemini {
+				return errors.New("Google's own API only takes requests in Gemini's format")
+			}
+			return nil
+		},
+		send: func(w http.ResponseWriter, r *http.Request, m router.Model) { s.sendTo(w, r, req, m) },
+	})
+}
+
+func writeUnknownModel(w http.ResponseWriter, r *http.Request, model string) {
+	writeError(w, r, http.StatusBadRequest, fmt.Sprintf("unknown model %q, available: %s", model, strings.Join(offeredModels, ", ")))
+}
+
+// serveModels lists the names that apps can ask for. The reply has the fields of both
+// OpenAI's and Anthropic's format.
+func serveModels(w http.ResponseWriter, _ *http.Request, _ keys.App) {
+	type model struct {
+		ID          string    `json:"id"`
+		Object      string    `json:"object"`
+		Type        string    `json:"type"`
+		DisplayName string    `json:"display_name"`
+		OwnedBy     string    `json:"owned_by"`
+		Created     int64     `json:"created"`
+		CreatedAt   time.Time `json:"created_at"`
+	}
+	reply := struct {
+		Object  string  `json:"object"`
+		Data    []model `json:"data"`
+		HasMore bool    `json:"has_more"`
+		FirstID string  `json:"first_id"`
+		LastID  string  `json:"last_id"`
+	}{Object: "list", FirstID: offeredModels[0], LastID: offeredModels[len(offeredModels)-1]}
+	for _, name := range offeredModels {
+		// The names have no date, and both formats use this one for that.
+		reply.Data = append(reply.Data, model{ID: name, Object: "model", Type: "model", DisplayName: name, OwnedBy: "orca", CreatedAt: time.Unix(0, 0).UTC()})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reply) // fails only if the app has gone
 }
 
 // serveCountTokens handles token counting in Anthropic's format. Only prompts
@@ -310,8 +374,8 @@ func (s *Server) serveCountTokens(w http.ResponseWriter, r *http.Request, app ke
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !isClaudeModel(model) {
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("token counting is not available for %q", model))
+	if !s.wantsClaude(r.Header, app, model) {
+		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("token counting is not available for %q, only for Claude models with a credential for Anthropic", model))
 		return
 	}
 	if !app.AllowCloud {
@@ -328,44 +392,31 @@ func (s *Server) serveChatCompletions(w http.ResponseWriter, r *http.Request, ap
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	switch {
-	case model == router.BatchModel:
-		s.sendToLocal(w, r, appRequest{app: app, body: body, requested: model})
-	case model == router.AutoModel:
-		s.serveAuto(w, r, appRequest{app: app, body: body, requested: model})
-	case slices.Contains(s.openRouterModels, model):
-		s.sendToOpenRouter(w, r, appRequest{app: app, body: body, requested: model}, model)
-	default:
-		writeError(w, r, http.StatusBadRequest, fmt.Sprintf("model %q is not available here, available: %s", model, s.availableModels(router.AutoModel, router.BatchModel)))
+	if isClaudeModel(model) && hasCredential(r.Header) {
+		// The app wants this model itself, but Anthropic doesn't take this format.
+		writeUnknownModel(w, r, model)
+		return
 	}
+	s.serveFromPool(w, r, appRequest{app: app, body: body, requested: model})
 }
 
 // answerFast answers a small side request with the local model. It reports
 // false, without replying, if Claude should answer instead.
 func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App, body []byte, model string) bool {
-	if s.fast == nil {
-		return false
-	}
-	req := router.Request{
-		Model:    model,
-		Class:    r.Header.Get(classHeader),
-		TextOnly: isTextOnly(body),
-		Tokens:   estimatedTokens(body),
-	}
-	if req.Role() != router.RoleFast {
+	if s.fast == nil || r.Header.Get(classHeader) != sideClass {
 		return false
 	}
 
 	busy := s.localRequests.Add(1) > 1
 	defer s.localRequests.Add(-1)
 	start := time.Now()
-	reply, err := s.fast.answer(r.Context(), req, body, busy)
+	reply, err := s.fast.answer(r.Context(), body, busy)
 	elapsed := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		s.logger.Info("Local model skipped", "role", router.RoleFast, "model", s.fast.name, "reason", err, "after", elapsed)
+		s.logger.Info("Local model skipped", "class", sideClass, "model", s.fast.name, "reason", err, "after", elapsed)
 		return false
 	}
-	s.logger.Info("Request answered", "role", router.RoleFast, "by", s.localProvider, "model", s.fast.name, "took", elapsed)
+	s.logger.Info("Request answered", "class", sideClass, "by", s.localProvider, "model", s.fast.name, "took", elapsed)
 	defer s.record(usage.Record{Time: start, App: app.Name, Requested: model, Model: s.fast.name, Provider: s.localProvider}, meterReply(reply), nil)
 	w.Header().Set("Content-Type", reply.contentType)
 	w.Header().Set(destinationHeader, s.localProvider+"/"+s.fast.name)
@@ -380,9 +431,9 @@ func (s *Server) answerFast(w http.ResponseWriter, r *http.Request, app keys.App
 func (s *Server) refuseCloud(w http.ResponseWriter, r *http.Request, app keys.App, model string) {
 	s.logger.Warn("Refused a cloud model", "app", app.Name, "model", model, "reason", "app is local-only")
 	message := fmt.Sprintf("app %q is local-only and %q is a cloud model", app.Name, model)
-	// Local-only apps can't use LM Studio either, so don't suggest its model.
-	if s.localProvider != "lmstudio" {
-		message += ", available: " + router.BatchModel
+	// Local-only apps can't use LM Studio either, so don't suggest its models.
+	if s.localProvider != router.LMStudio {
+		message += ", available: " + strings.Join(offeredModels, ", ")
 	}
 	writeError(w, r, http.StatusForbidden, message)
 }
@@ -398,8 +449,7 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 		writeError(w, r, http.StatusForbidden, "this request has a key for OpenRouter or Google, which can't go to Anthropic, remove it or choose another model")
 		return
 	}
-	hasCredential := hasValue(r.Header, "Authorization") || hasValue(r.Header, "X-Api-Key")
-	if app.Name != "" && !hasCredential {
+	if app.Name != "" && !hasCredential(r.Header) {
 		if s.anthropicKey == "" {
 			writeError(w, r, http.StatusForbidden, "Orca has no Anthropic API key, set ANTHROPIC_API_KEY before starting it")
 			return
@@ -421,13 +471,13 @@ func (s *Server) sendToAnthropic(w http.ResponseWriter, r *http.Request, app key
 	s.forward(w, r, s.anthropic, usage.Record{App: app.Name, Requested: model, Model: model, Provider: "anthropic"})
 }
 
-// sendToLocal sends a request to the batch model, after checking that the
-// whole prompt fits. Ollama would otherwise cut it short without saying so. LM
-// Studio may run models on another device, so local-only apps can't use it.
-func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequest) {
-	if s.localProvider == "lmstudio" && !req.app.AllowCloud {
-		s.logger.Warn("Refused a local model on LM Studio", "app", req.app.Name, "model", s.batchModel, "reason", "LM Studio may run models on another device")
-		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only, and LM Studio may run %q on another device, use Ollama for this app", req.app.Name, s.batchModel))
+// sendToLocal sends a request to a local model, after checking that the whole prompt
+// fits. Ollama would otherwise cut it short without saying so. LM Studio may run models
+// on another device, so local-only apps can't use it.
+func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequest, model *localModel) {
+	if s.localProvider == router.LMStudio && !req.app.AllowCloud {
+		s.logger.Warn("Refused a local model on LM Studio", "app", req.app.Name, "model", model.name, "reason", "LM Studio may run models on another device")
+		writeError(w, r, http.StatusForbidden, fmt.Sprintf("app %q is local-only, and LM Studio may run %q on another device, use Ollama for this app", req.app.Name, model.name))
 		return
 	}
 	s.localRequests.Add(1)
@@ -437,13 +487,13 @@ func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequ
 	s.measuring.RLock()
 	s.measuring.RUnlock()
 
-	info, err := s.localBackend.ContextLength(r.Context(), s.batchModel)
+	info, err := model.backend.ContextLength(r.Context(), model.name)
 	if r.Context().Err() != nil {
 		return // the app disconnected, so nobody is waiting for a reply
 	}
 	if err != nil {
 		s.logger.Error("Checking the local model", "error", err)
-		writeError(w, r, http.StatusBadGateway, "local model unavailable: "+err.Error())
+		writeError(w, r, http.StatusBadGateway, "local model unavailable: "+unavailableText(s.localProvider, err))
 		return
 	}
 	if err := checkLocalRequest(req.body); err != nil {
@@ -457,11 +507,7 @@ func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequ
 		return
 	}
 
-	target := s.batchModel
-	if info.id != "" {
-		target = info.id
-	}
-	body, err := withModel(req.body, target)
+	body, err := withModel(req.body, cmp.Or(info.id, model.name))
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -483,15 +529,18 @@ func (s *Server) sendToLocal(w http.ResponseWriter, r *http.Request, req appRequ
 		}
 	}
 	setBody(r, body)
-	s.logger.Info("Routing request", "app", req.app.Name, "path", r.URL.Path, "to", s.localProvider, "model", s.batchModel, "estimated_tokens", promptTokens)
+	s.logger.Info("Routing request", "app", req.app.Name, "path", r.URL.Path, "to", s.localProvider, "model", model.name, "estimated_tokens", promptTokens)
 	r.Header.Del("Accept-Encoding") // so that Orca can read the reply
-	s.forward(w, r, s.local, usage.Record{App: req.app.Name, Requested: req.requested, Model: s.batchModel, Provider: s.localProvider})
+	// Local programs never need the app's credentials, so they stop here.
+	proxy := s.newProxy(s.localURL, s.localProvider+"/"+model.name, "Authorization", "X-Api-Key", "Cookie")
+	s.forward(w, r, proxy, usage.Record{App: req.app.Name, Requested: req.requested, Model: model.name, Provider: s.localProvider})
 }
 
 // newProxy returns a proxy that forwards requests to target, leaving out the
 // named request headers. ReverseProxy passes streamed replies on immediately.
 func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ...string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
+		Transport: promptTransport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Trailer = nil // headers sent after the body, which takeKey doesn't check
@@ -503,7 +552,7 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 			// An app that follows a redirect would send its prompt and Orca key
 			// to an address that Orca hasn't checked.
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-				return fmt.Errorf("unexpected redirect: %s", resp.Status)
+				return errRedirect
 			}
 			resp.Header.Set(destinationHeader, destination)
 			return nil
@@ -512,10 +561,55 @@ func (s *Server) newProxy(target *url.URL, destination string, withoutHeaders ..
 			if r.Context().Err() != nil {
 				return // the app disconnected, so nobody is waiting for a reply
 			}
-			s.logger.Error("Forwarding request", "to", destination, "error", err)
+			s.logger.Error("Forwarding request", "to", destination, "error", describe(err))
 			writeError(w, r, http.StatusBadGateway, "could not reach "+destination)
 		},
+		ErrorLog: log.New(brokenReplyLog{s.logger, destination}, "", 0),
 	}
+}
+
+// promptTransport carries prompts. Orca's own questions to the same servers use other
+// connections, so that text left over from a reply can't be taken for an answer.
+var promptTransport = http.DefaultTransport.(*http.Transport).Clone()
+
+var errRedirect = errors.New("unexpected redirect")
+
+// describe says what went wrong with a request to a provider or a local program. Go's
+// own error can quote the reply, and a broken server may repeat the prompt in it, so
+// that text must not get into the log.
+func describe(err error) string {
+	var timeout interface{ Timeout() bool }
+	var network *net.OpError
+	var certificate *tls.CertificateVerificationError
+	switch {
+	case errors.Is(err, errRedirect):
+		return errRedirect.Error()
+	case errors.Is(err, context.Canceled):
+		return "the app disconnected"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "it took too long"
+	case errors.As(err, &network):
+		return network.Error()
+	case errors.As(err, &certificate):
+		return "its certificate is not valid"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the connection closed early"
+	default:
+		return "the connection failed, or the reply is not valid HTTP"
+	}
+}
+
+// brokenReplyLog receives what ReverseProxy logs, which is only about replies that
+// break off. It leaves out the text for the same reason as describe.
+type brokenReplyLog struct {
+	logger      *slog.Logger
+	destination string
+}
+
+// Write implements io.Writer.
+func (b brokenReplyLog) Write(p []byte) (int, error) {
+	b.logger.Warn("A reply broke off", "from", b.destination)
+	return len(p), nil
 }
 
 // takeKey returns the Orca key in h, or "" if there is none. Apps can send it in
@@ -659,11 +753,11 @@ func encodeFields(fields map[string]json.RawMessage) ([]byte, error) {
 // to the cloud. Colons and slashes appear only in the names of Ollama models,
 // such as "claude-style:8b".
 func isClaudeModel(model string) bool {
-	return claudeModel.MatchString(model)
+	return claudeModel.MatchString(model) && !strings.Contains(model, keys.Prefix)
 }
 
 // claudeModel leaves no room for other text, because model names are logged and
-// recorded. Square brackets are for variants such as "[1m]".
+// recorded. A key that ended up in one must not be. Square brackets are for variants such as "[1m]".
 var claudeModel = regexp.MustCompile(`^claude-[a-zA-Z0-9._\[\]-]{1,100}$`)
 
 // usesClaudeLogin reports whether a request is signed in with a Claude account.

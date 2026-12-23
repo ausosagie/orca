@@ -50,13 +50,13 @@ func startLoggingFastOrca(t *testing.T, anthropic, ollama *fakeProvider, maxWait
 	orca := New(Options{
 		AnthropicURL:       anthropic.url,
 		OllamaURL:          ollama.url,
-		BatchModel:         "local",
+		Models:             localPool,
 		Keys:               newKeyStore(t),
 		Logger:             logger,
 		ForwardClaudeLogin: true,
 		FastModel:          "local",
 		MaxWait:            maxWait,
-		NoBatchThinking:    true, // must not affect the fast model
+		NoLocalThinking:    true, // must not affect the fast model
 	})
 	if err := orca.MeasureLocalModels(t.Context()); err != nil {
 		t.Fatalf("Measuring the fake local model: %v", err)

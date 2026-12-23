@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ausosagie/orca/internal/router"
 )
 
 const (
@@ -182,7 +184,9 @@ func TestTranslatedForLocalModel(t *testing.T) {
 
 // The method comes after the last colon.
 func TestTranslatedModelWithColon(t *testing.T) {
-	orca := startPaidOrca(t, 10, 10, func(o *Options) { o.OpenRouterModels = []string{"maker/model:free"} })
+	orca := startPaidOrca(t, 10, 10, func(o *Options) {
+		o.Models = []router.Model{{Name: "maker/model:free", Provider: router.OpenRouter, Tier: router.TierLow}}
+	})
 	orca.cloud.prices = strings.Replace(paidPrices, paidModel, "maker/model:free", 1)
 	orca.cloud.handle = streamSaying("cloud")
 	resp, reply := orca.postGemini(t, foreignPath("maker/model:free"), orca.openKey, foreignBody)
@@ -296,7 +300,7 @@ func TestTranslatedRefusals(t *testing.T) {
 		{name: "over_limit", model: paidModel, body: strings.Replace(foreignBody, "Hi", strings.Repeat("a", 9000), 1), wantStatus: http.StatusPaymentRequired, want: "FAILED_PRECONDITION"},
 		{name: "too_long_for_local", model: "orca/batch", body: strings.Replace(foreignBody, "Hi", long(1500), 1), wantStatus: http.StatusBadRequest, want: "too long"},
 		{name: "web_search", model: paidModel, body: `{"contents":[{"parts":[{"text":"Hi"}]}],"tools":[{"googleSearch":{}}]}`, wantStatus: http.StatusBadRequest, want: "googleSearch"},
-		{name: "unknown_model", model: "maker/other", body: foreignBody, wantStatus: http.StatusForbidden, want: "orca/batch, " + paidModel},
+		{name: "unknown_model", model: "maker/other", body: foreignBody, wantStatus: http.StatusBadRequest, want: "unknown model"},
 		{name: "repeated_argument", model: "orca/batch", body: `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"f","args":{"PRIVATE":1,"PRIVATE":2}}}]}]}`, wantStatus: http.StatusBadRequest, want: "repeated"},
 		{name: "repeated_field", model: "orca/batch", body: `{"contents":[{"parts":[{"text":"PRIVATE","text":"Hi"}]}]}`, wantStatus: http.StatusBadRequest, want: "repeated"},
 		{name: "unknown_field", model: "orca/auto", body: `{"PRIVATE":1}`, wantStatus: http.StatusBadRequest, want: "PRIVATE"},

@@ -1,7 +1,11 @@
 package e2e
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,13 +18,21 @@ import (
 const (
 	claudeRequest = `{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
 	batchRequest  = `{"model":"orca/batch","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
+
+	// Settings with a pool of fake models.
+	localPool = `models: [{name: "fake:latest", provider: ollama, tier: low}]` + "\n"
+	mixedPool = `models:
+  - {name: "fake:latest", provider: ollama, tier: low}
+  - {name: fake/model, provider: openrouter, tier: medium}
+`
+	planPool = mixedPool + "  - {name: gemini-4-hydrogen, provider: gemini, tier: high}\n"
 )
 
 func TestRouting(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrca(t, []string{"ANTHROPIC_API_KEY=provider-key"},
-		"-anthropic_url="+cloud.url, "-ollama_url="+local.url, "-batch_model=fake:latest", "-monthly_limit=5")
+	orca := startOrcaWithSettings(t, localPool+"monthly_limit: 5", []string{"ANTHROPIC_API_KEY=provider-key"},
+		"-anthropic_url="+cloud.url, "-ollama_url="+local.url)
 
 	// The first key is created while Orca is running, and must work right away.
 	open := orca.createKey(t, "open")
@@ -35,7 +47,7 @@ func TestRouting(t *testing.T) {
 		{name: "claude", path: "/v1/messages", key: open, body: claudeRequest, wantStatus: http.StatusOK, wantCloud: 1},
 		{name: "batch", path: "/v1/messages", key: open, body: batchRequest, wantStatus: http.StatusOK, wantLocal: 1},
 		{name: "batch_openai_format", path: "/v1/chat/completions", key: private, body: batchRequest, wantStatus: http.StatusOK, wantLocal: 1},
-		{name: "local_only_app_asks_for_claude", path: "/v1/messages", key: private, body: claudeRequest, wantStatus: http.StatusForbidden},
+		{name: "local_only_app_asks_for_claude", path: "/v1/messages", key: private, body: claudeRequest, wantStatus: http.StatusBadRequest},
 		{name: "no_key", path: "/v1/messages", body: claudeRequest, wantStatus: http.StatusUnauthorized},
 		{name: "wrong_key", path: "/v1/messages", key: "orca_wrong", body: batchRequest, wantStatus: http.StatusUnauthorized},
 		{name: "unknown_model", path: "/v1/messages", key: open, body: `{"model":"gpt-5"}`, wantStatus: http.StatusBadRequest},
@@ -80,7 +92,7 @@ func TestRouting(t *testing.T) {
 func TestDeletedKeyStopsWorking(t *testing.T) {
 	t.Parallel()
 	local := startFakeProvider(t)
-	orca := startOrca(t, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	orca := startOrcaWithSettings(t, localPool, nil, "-ollama_url="+local.url)
 	orca.createKey(t, "kept") // so that keys are still required afterwards
 	key := orca.createKey(t, "removed")
 
@@ -130,7 +142,7 @@ func TestBatchThinkingFromSettings(t *testing.T) {
 	}
 	for _, test := range tests {
 		local := startFakeProvider(t)
-		orca := startOrcaWithSettings(t, test.settings, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+		orca := startOrcaWithSettings(t, localPool+test.settings, nil, "-ollama_url="+local.url)
 		if status, reply := post(t, orca.address+"/v1/chat/completions", nil, batchRequest); status != http.StatusOK {
 			t.Errorf("With settings %q: reply = %d %s, want %d", test.settings, status, reply, http.StatusOK)
 		}
@@ -152,7 +164,7 @@ func TestFastModelFromSettings(t *testing.T) {
 		"-anthropic_url="+cloud.url, "-ollama_url="+local.url)
 
 	// Claude answers until Orca has measured the local model.
-	header := map[string]string{"X-Claude-Code-Request-Class": "auxiliary"}
+	header := map[string]string{"X-Claude-Code-Request-Class": "auxiliary", "X-Api-Key": "app-key"}
 	for start := time.Now(); len(local.received()) == 0; time.Sleep(10 * time.Millisecond) {
 		if time.Since(start) > 5*time.Second {
 			t.Fatal("Local model received no side requests after 5s")
@@ -166,7 +178,7 @@ func TestFastModelFromSettings(t *testing.T) {
 func TestLMStudioFromSettings(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
-	settings := "lmstudio_url: " + local.url + "\nbatch_model: fake/local\nfast_model: fake/local\nmax_wait: 5s\nforward_claude_login: true"
+	settings := "lmstudio_url: " + local.url + "\nmodels: [{name: fake/local, provider: lmstudio, tier: low}]\nfast_model: fake/local\nmax_wait: 5s\nforward_claude_login: true"
 	orca := startOrcaWithSettings(t, settings, nil, "-anthropic_url="+cloud.url)
 	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
 
@@ -206,11 +218,45 @@ func TestLMStudioFromSettings(t *testing.T) {
 	}
 }
 
+// Go's HTTP client logs what a server sends after its reply, unless Orca stops it.
+func TestTextAfterReplyIsNotLogged(t *testing.T) {
+	t.Parallel()
+	closed := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(closed)
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Errorf("Fake server could not read the request: %v", err)
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}") // a failure shows up in the reply
+		time.Sleep(100 * time.Millisecond)                                     // until Orca has read the reply
+		io.WriteString(conn, "ZEBRASECRET")
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Errorf("Reading after the extra text = %v, want Orca to close the connection", err)
+		}
+	}))
+	defer server.Close()
+	orca := startOrca(t, nil, "-anthropic_url="+server.URL)
+	if status, reply := post(t, orca.address+"/v1/messages", map[string]string{"X-Api-Key": "own-key"}, claudeRequest); status != http.StatusOK || reply != "{}" {
+		t.Errorf("Reply = %d %q, want %d {}", status, reply, http.StatusOK)
+	}
+	<-closed // the log line would come before this
+	if strings.Contains(orca.log.String(), "ZEBRASECRET") {
+		t.Error("The log has text from the server in it")
+	}
+}
+
 func TestStoppingFinishesOpenRequests(t *testing.T) {
 	t.Parallel()
 	local := startFakeProvider(t)
 	local.hold = make(chan struct{})
-	orca := startOrca(t, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	orca := startOrcaWithSettings(t, localPool, nil, "-ollama_url="+local.url)
 
 	var wg sync.WaitGroup
 	defer wg.Wait() // also if post ends the test early
@@ -245,7 +291,7 @@ func TestSpendingLimit(t *testing.T) {
 	t.Parallel()
 	cloud := startFakeProvider(t)
 	// A request reserves about 2 cents and costs 1, so the third doesn't fit.
-	const settings = "openrouter_models: fake/model, fake/other\nmonthly_limit: 5\nmonthly_limit_per_app: 0.035"
+	const settings = mixedPool + "monthly_limit: 5\nmonthly_limit_per_app: 0.035"
 	const body = `{"model":"fake/model","max_tokens":18000,"messages":[{"role":"user","content":"Reply OK"}]}`
 	orca := startOrcaWithSettings(t, settings, []string{"OPENROUTER_API_KEY=provider-key"}, "-openrouter_url="+cloud.url)
 	first, second := orca.createKey(t, "first"), orca.createKey(t, "second")
@@ -296,8 +342,8 @@ func TestSpendingLimit(t *testing.T) {
 func TestStatus(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrcaWithSettings(t, "monthly_limit: 5", nil,
-		"-anthropic_url="+cloud.url, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	orca := startOrcaWithSettings(t, localPool+"monthly_limit: 5", nil,
+		"-anthropic_url="+cloud.url, "-ollama_url="+local.url)
 	key := orca.createKey(t, "tester")
 	post(t, orca.address+"/v1/chat/completions", bearer(key), batchRequest)
 	post(t, orca.address+"/v1/messages", map[string]string{"X-Orca-Key": key, "X-Api-Key": "provider-key"}, claudeRequest)
@@ -347,7 +393,7 @@ func TestAutoModel(t *testing.T) {
 	t.Parallel()
 	const body = `{"model":"orca/auto","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrcaWithSettings(t, "openrouter_models: fake/model\nmonthly_limit: 5\nbatch_model: fake:latest", []string{"OPENROUTER_API_KEY=provider-key"},
+	orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5\napps: {open: {tier: low}, private: {tier: low}}", []string{"OPENROUTER_API_KEY=provider-key"},
 		"-openrouter_url="+cloud.url, "-ollama_url="+local.url)
 	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
 
@@ -375,8 +421,9 @@ func TestAutoModel(t *testing.T) {
 func TestGeminiSettings(t *testing.T) {
 	t.Parallel()
 	google, other := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=openrouter-key", "ANTHROPIC_API_KEY=anthropic-key"},
-		"-gemini_url="+google.url, "-openrouter_url="+other.url, "-anthropic_url="+other.url, "-monthly_limit=5")
+	orca := startOrcaWithSettings(t, "models: [{name: gemini-4-neon, provider: gemini, tier: max}]\nmonthly_limit: 5",
+		[]string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=openrouter-key", "ANTHROPIC_API_KEY=anthropic-key"},
+		"-gemini_url="+google.url, "-openrouter_url="+other.url, "-anthropic_url="+other.url)
 	key := orca.createKey(t, "app")
 
 	const body = `{"contents":[{"parts":[{"text":"Reply OK"}]}],"generationConfig":{"maxOutputTokens":10}}`
@@ -401,7 +448,7 @@ func TestGeminiSettings(t *testing.T) {
 func TestLocalModelWithKeyInAddress(t *testing.T) {
 	t.Parallel()
 	local := startFakeProvider(t)
-	orca := startOrca(t, nil, "-ollama_url="+local.url, "-batch_model=fake:latest")
+	orca := startOrcaWithSettings(t, localPool, nil, "-ollama_url="+local.url)
 	key := orca.createKey(t, "-local_only", "sdk")
 
 	status, reply := post(t, orca.address+"/key/"+key+"/v1/chat/completions", nil, batchRequest)
@@ -421,8 +468,8 @@ func TestLocalModelWithKeyInAddress(t *testing.T) {
 func TestTranslation(t *testing.T) {
 	t.Parallel()
 	cloud, local := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
-		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+local.url, "-batch_model=fake:latest")
+	orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5", []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-ollama_url="+local.url)
 	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
 
 	const body = `{"contents":[{"parts":[{"text":"Reply OK"}]}],"generationConfig":{"maxOutputTokens":65536}}`
@@ -448,39 +495,151 @@ func TestTranslation(t *testing.T) {
 	}
 }
 
-func TestPlanModel(t *testing.T) {
+func TestPlanningNeedsAHighTier(t *testing.T) {
 	t.Parallel()
 	google, cloud, local := startFakeProvider(t), startFakeProvider(t), startFakeProvider(t)
 	env := []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}
-	flags := []string{"-gemini_url=" + google.url, "-openrouter_url=" + cloud.url, "-openrouter_models=fake/model", "-ollama_url=" + local.url, "-batch_model=fake:latest", "-max_wait=0s"}
-	orca := startOrcaWithSettings(t, "plan_model: gemini-4-hydrogen\nmonthly_limit: 5\n", env, flags...)
+	flags := []string{"-gemini_url=" + google.url, "-openrouter_url=" + cloud.url, "-ollama_url=" + local.url}
+	orca := startOrcaWithSettings(t, planPool+"monthly_limit: 5\napps: {private: {tier: low}}", env, flags...)
 	open, private := orca.createKey(t, "open"), orca.createKey(t, "-local_only", "private")
 
 	for _, test := range []struct {
 		name, key, text                  string
+		wantStatus                       int
 		wantGoogle, wantCloud, wantLocal int // requests received so far
 	}{
-		{name: "plan", key: open, text: "/plan Add a cache.", wantGoogle: 1},
-		{name: "work", key: open, text: "Add a cache.", wantGoogle: 1, wantCloud: 1},
-		{name: "local_only", key: private, text: "/plan Add a cache.", wantGoogle: 1, wantCloud: 1, wantLocal: 1},
+		{name: "plan", key: open, text: "/plan Add a cache.", wantStatus: http.StatusOK, wantGoogle: 1},
+		{name: "work", key: open, text: "Add a cache.", wantStatus: http.StatusOK, wantGoogle: 1, wantCloud: 1},
+		{name: "local_only_work", key: private, text: "Add a cache.", wantStatus: http.StatusOK, wantGoogle: 1, wantCloud: 1, wantLocal: 1},
+		{name: "local_only_plan", key: private, text: "/plan Add a cache.", wantStatus: http.StatusForbidden, wantGoogle: 1, wantCloud: 1, wantLocal: 1},
 	} {
 		body := `{"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\n` + test.text + `\n</USER_REQUEST>"}]}],"generationConfig":{"maxOutputTokens":65536}}`
 		status, reply := post(t, orca.address+"/v1beta/models/orca/auto:streamGenerateContent?alt=sse", map[string]string{"X-Goog-Api-Key": test.key}, body)
-		if status != http.StatusOK || !strings.Contains(reply, `"text":"OK"`) {
-			t.Errorf("%s: reply = %d %s, want OK", test.name, status, reply)
+		if status != test.wantStatus || status == http.StatusOK && !strings.Contains(reply, `"text":"OK"`) {
+			t.Errorf("%s: reply = %d %s, want %d", test.name, status, reply, test.wantStatus)
 		}
 		if gotGoogle, gotCloud, gotLocal := len(google.received()), len(cloud.received()), len(local.received()); gotGoogle != test.wantGoogle || gotCloud != test.wantCloud || gotLocal != test.wantLocal {
 			t.Errorf("%s: Google, OpenRouter and Ollama received %d, %d and %d requests so far, want %d, %d and %d",
 				test.name, gotGoogle, gotCloud, gotLocal, test.wantGoogle, test.wantCloud, test.wantLocal)
 		}
 	}
+}
 
-	off := startOrcaWithSettings(t, "plan_model: gemini-4-hydrogen\n", []string{"OPENROUTER_API_KEY=provider-key"}, flags...)
-	const want = "plan_model is off, it needs GEMINI_API_KEY and monthly_limit"
-	// The warning can come just after the address that startOrca waits for.
-	for start := time.Now(); !strings.Contains(off.log.String(), want); time.Sleep(time.Millisecond) {
-		if time.Since(start) > 5*time.Second {
-			t.Fatalf("Without a Gemini key and a limit, orca's log has no %q:\n%s", want, off.log)
+func TestWarnsAboutUnusableSettings(t *testing.T) {
+	t.Parallel()
+	orca := startOrcaWithSettings(t, planPool+"apps: {mistyped: {tier: low}}", []string{"OPENROUTER_API_KEY=provider-key"})
+	// A warning can come just after the address that startOrca waits for.
+	for _, want := range []string{"gemini are off, they need GEMINI_API_KEY and monthly_limit", "openrouter are off, they need monthly_limit", "app=mistyped"} {
+		for start := time.Now(); !strings.Contains(orca.log.String(), want); time.Sleep(time.Millisecond) {
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("Without a Gemini key, a limit and the app's key, orca's log has no %q:\n%s", want, orca.log)
+			}
 		}
+	}
+}
+
+func TestStrategyAndWaitFromSettings(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		settings  string
+		wantLocal bool
+	}{
+		{settings: "strategy: local", wantLocal: true}, // although its speed isn't known
+		{settings: "max_wait: 1ns"},                    // no local model is ever that fast
+	} {
+		cloud, local := startFakeProvider(t), startFakeProvider(t)
+		orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5\n"+test.settings, []string{"OPENROUTER_API_KEY=provider-key"},
+			"-openrouter_url="+cloud.url, "-ollama_url="+local.url)
+		key := orca.createKey(t, "tester")
+		const body = `{"model":"orca/low","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
+		for i := range 3 {
+			if status, reply := post(t, orca.address+"/v1/chat/completions", bearer(key), body); status != http.StatusOK {
+				t.Errorf("%s: status = %d, want %d, reply: %s", test.settings, status, http.StatusOK, reply)
+			}
+			if i == 0 && !test.wantLocal {
+				time.Sleep(200 * time.Millisecond) // long enough to measure the fake model
+			}
+		}
+		wantCloud, wantLocal := 3, 0
+		if test.wantLocal {
+			wantCloud, wantLocal = 0, 3
+		}
+		if gotCloud, gotLocal := len(cloud.received()), len(local.received()); gotCloud != wantCloud || gotLocal != wantLocal {
+			t.Errorf("%s: OpenRouter and Ollama received %d and %d requests, want %d and %d", test.settings, gotCloud, gotLocal, wantCloud, wantLocal)
+		}
+	}
+}
+
+func TestWithoutSettings(t *testing.T) {
+	t.Parallel()
+	local := startFakeProvider(t)
+	orca := startOrca(t, nil, "-ollama_url="+local.url)
+	// The fake Ollama doesn't have the default model, but Orca must ask it to load it.
+	status, reply := post(t, orca.address+"/v1/chat/completions", nil, batchRequest)
+	if want := "see Orca's log"; status != http.StatusBadGateway || !strings.Contains(reply, want) {
+		t.Errorf("Reply = %d %s, want %d saying %q", status, reply, http.StatusBadGateway, want)
+	}
+	if want := `Checking the local model" error="model \"llama3.1:latest`; !strings.Contains(orca.log.String(), want) {
+		t.Errorf("Orca's log has no %s", want)
+	}
+}
+
+// Settings from before the pool must not start Orca with another choice of models
+// than the user made.
+func TestOldSettingsStopOrca(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "orca.yaml"), []byte("batch_model: fake:latest\nplan_model: gemini-4-hydrogen\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, orcaPath, "serve", "-port=0", "-config_dir="+dir)
+	cmd.Env = []string{"HOME=" + t.TempDir()}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Error("orca serve ended without an error")
+	}
+	for _, want := range []string{`- {name: "fake:latest", provider: ollama, tier: low}`, `- {name: "gemini-4-hydrogen", provider: gemini, tier: high}`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("orca serve printed no %s:\n%s", want, out)
+		}
+	}
+}
+
+func TestExplain(t *testing.T) {
+	t.Parallel()
+	cloud, local := startFakeProvider(t), startFakeProvider(t)
+	orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5", []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-ollama_url="+local.url)
+	key := orca.createKey(t, "tester")
+	const body = `{"model":"orca","max_tokens":10,"messages":[{"role":"user","content":"Reply OK"}]}`
+	if status, reply := post(t, orca.address+"/v1/chat/completions", bearer(key), body); status != http.StatusOK {
+		t.Fatalf("Status = %d, want %d, reply: %s", status, http.StatusOK, reply)
+	}
+
+	explain := func() string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), orcaPath, "explain", "-config_dir="+orca.configDir)
+		cmd.Env = []string{"HOME=" + t.TempDir()}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("orca explain: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	var got string
+	for start := time.Now(); time.Since(start) < 5*time.Second; time.Sleep(50 * time.Millisecond) {
+		if got = explain(); strings.Contains(got, "tester asked for orca") {
+			break
+		}
+	}
+	for _, want := range []string{"tester asked for orca", "Tier medium or better, strategy economy", "* fake/model", "answered", "below the tier"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("orca explain has no %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Reply OK") {
+		t.Errorf("orca explain shows text from the request:\n%s", got)
 	}
 }

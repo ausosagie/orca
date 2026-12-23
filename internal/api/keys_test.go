@@ -40,7 +40,7 @@ func startKeyedOrca(t *testing.T, anthropicKey string) keyedOrca {
 	orca := New(Options{
 		AnthropicURL: anthropic.url,
 		OllamaURL:    ollama.url,
-		BatchModel:   "local",
+		Models:       localPool,
 		Keys:         store,
 		AnthropicKey: anthropicKey,
 		Ledger:       newLedger(t, 1000, 1000),
@@ -210,14 +210,22 @@ func TestClaudeLoginAfterEmptyValueNeedsOptIn(t *testing.T) {
 	}
 }
 
+// Without a key for Anthropic, a Claude model's name only says what the app needs.
 func TestMissingAnthropicKey(t *testing.T) {
 	orca := startKeyedOrca(t, "")
-	resp, body := post(t, orca.address+"/v1/messages", claudeRequest, map[string]string{"Authorization": "Bearer " + orca.openKey})
-	if got, want := resp.StatusCode, http.StatusForbidden; got != want {
-		t.Errorf("Status = %d, want %d", got, want)
+	header := map[string]string{"Authorization": "Bearer " + orca.openKey}
+	resp, body := post(t, orca.address+"/v1/messages", claudeRequest, header)
+	if want := "no model of tier high"; resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, want) {
+		t.Errorf("Reply = %d %s, want %d and %q", resp.StatusCode, body, http.StatusBadRequest, want)
 	}
-	if want := "ANTHROPIC_API_KEY"; !strings.Contains(body, want) {
-		t.Errorf("Body = %q, want it to mention %s", body, want)
+	if resp, body := post(t, orca.address+"/v1/messages", `{"model":"claude-sonnet-5-6"}`, header); resp.StatusCode != http.StatusOK {
+		t.Errorf("Reply to a request for Sonnet = %d %s, want %d from the local model", resp.StatusCode, body, http.StatusOK)
+	}
+	if resp, body := post(t, orca.address+"/v1/messages/count_tokens", claudeRequest, header); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("Reply to counting tokens = %d %s, want %d", resp.StatusCode, body, http.StatusBadRequest)
+	}
+	if n := len(orca.anthropic.received()); n != 0 {
+		t.Errorf("Anthropic received %d requests, want 0", n)
 	}
 }
 
@@ -226,7 +234,7 @@ func TestAnthropicKeyNeedsAppKey(t *testing.T) {
 	server := httptest.NewServer(New(Options{
 		AnthropicURL: anthropic.url,
 		OllamaURL:    anthropic.url,
-		BatchModel:   "local",
+		Models:       localPool,
 		Keys:         newKeyStore(t),
 		AnthropicKey: "provider-key",
 		Logger:       slog.New(slog.DiscardHandler),
@@ -235,12 +243,8 @@ func TestAnthropicKeyNeedsAppKey(t *testing.T) {
 
 	post(t, server.URL+"/v1/messages", claudeRequest, map[string]string{"Authorization": ""})
 
-	requests := anthropic.received()
-	if len(requests) != 1 {
-		t.Fatalf("Anthropic received %d requests, want 1", len(requests))
-	}
-	if got := requests[0].header.Get("X-Api-Key"); got != "" {
-		t.Errorf("Anthropic received X-Api-Key = %q from an app without an Orca key, want none", got)
+	if n := len(anthropic.received()); n != 0 {
+		t.Errorf("Anthropic received %d requests from an app without any key, want 0", n)
 	}
 }
 
@@ -253,7 +257,7 @@ func TestDamagedKeyFileRefusesRequests(t *testing.T) {
 	server := httptest.NewServer(New(Options{
 		AnthropicURL: provider.url,
 		OllamaURL:    provider.url,
-		BatchModel:   "local",
+		Models:       localPool,
 		Keys:         keys.NewStore(path),
 		Logger:       slog.New(slog.DiscardHandler),
 	}))

@@ -3,10 +3,13 @@ package api
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/usage"
 )
 
@@ -35,6 +38,7 @@ func startGeminiOrca(t *testing.T, limit float64, change func(*Options)) paidOrc
 	orca := startPaidOrca(t, limit, limit, func(o *Options) {
 		o.GeminiURL = o.AnthropicURL
 		o.GeminiKey = "google-key"
+		o.Models = append(slices.Clone(testPool), router.Model{Name: "gemini-4-neon", Provider: router.Gemini, Tier: router.TierMax})
 		if change != nil {
 			change(o)
 		}
@@ -195,6 +199,7 @@ func TestGeminiRefusals(t *testing.T) {
 		local      bool // whether the app is local-only
 		key        string
 		body       string // geminiBody if empty
+		header     map[string]string
 		limit      float64
 		change     func(*Options)
 		wantStatus int
@@ -208,8 +213,10 @@ func TestGeminiRefusals(t *testing.T) {
 		{name: "no_limit", change: func(o *Options) { o.Ledger = nil }, wantStatus: http.StatusForbidden, wantError: "monthly_limit"},
 		{name: "over_limit", limit: 0.01, wantStatus: http.StatusPaymentRequired, wantError: "limit", wantName: "FAILED_PRECONDITION"},
 		{name: "web_search", body: `{"contents":[],"tools":[{"googleSearch":{}}],"generationConfig":{"maxOutputTokens":10}}`, wantStatus: http.StatusBadRequest, wantError: "googleSearch", wantName: "INVALID_ARGUMENT"},
-		{name: "unknown_model", path: "/v1beta/models/gemini-9:generateContent", wantStatus: http.StatusForbidden, wantError: "price"},
-		{name: "local_model", path: "/v1beta/models/orca-batch:generateContent", wantStatus: http.StatusForbidden, wantError: "price"},
+		{name: "unknown_model", path: "/v1beta/models/gemini-9:generateContent", wantStatus: http.StatusBadRequest, wantError: "unknown model"},
+		{name: "not_in_the_pool", path: "/v1beta/models/gemini-4-carbon:generateContent", wantStatus: http.StatusBadRequest, wantError: "unknown model"},
+		{name: "local_model", path: "/v1beta/models/orca-batch:generateContent", wantStatus: http.StatusBadRequest, wantError: "unknown model"},
+		{name: "claude_with_own_credential", path: "/v1beta/models/claude-fable-5-2:generateContent", header: map[string]string{"X-Api-Key": "own-key"}, wantStatus: http.StatusBadRequest, wantError: "unknown model"},
 		{name: "other_method", path: "/v1beta/models/gemini-4-neon:batchGenerateContent", wantStatus: http.StatusNotFound, wantError: "batchGenerateContent"},
 		{name: "no_method", path: "/v1beta/models/gemini-4-neon", wantStatus: http.StatusNotFound, wantError: "not available"},
 		{name: "stream_as_a_list", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", wantStatus: http.StatusBadRequest, wantError: "alt=sse"},
@@ -236,7 +243,9 @@ func TestGeminiRefusals(t *testing.T) {
 			if body == "" {
 				body = geminiBody
 			}
-			resp, reply := orca.postGemini(t, path, key, body)
+			header := map[string]string{"Authorization": "", geminiKeyHeader: key}
+			maps.Copy(header, test.header)
+			resp, reply := post(t, orca.address+path, body, header)
 			if resp.StatusCode != test.wantStatus {
 				t.Errorf("Status = %d, want %d", resp.StatusCode, test.wantStatus)
 			}
@@ -281,8 +290,8 @@ func TestRefusedGeminiPromptIsNotLogged(t *testing.T) {
 		}
 	}
 	for _, key := range []string{orca.openKey, orca.localKey} {
-		if resp, reply := orca.postGemini(t, "/v1beta/models/PRIVATE:generateContent", key, geminiBody); resp.StatusCode != http.StatusForbidden {
-			t.Errorf("Unknown model: reply = %d %q, want %d", resp.StatusCode, reply, http.StatusForbidden)
+		if resp, reply := orca.postGemini(t, "/v1beta/models/PRIVATE:generateContent", key, geminiBody); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("Unknown model: reply = %d %q, want %d", resp.StatusCode, reply, http.StatusBadRequest)
 		}
 	}
 	if logs := orca.logs.String(); strings.Contains(logs, "PRIVATE") {

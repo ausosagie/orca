@@ -2,66 +2,15 @@ package api
 
 import (
 	"encoding/json"
-	"net/http"
 	"slices"
 	"strings"
-
-	"github.com/ausosagie/orca/internal/keys"
-	"github.com/ausosagie/orca/internal/prices"
 )
-
-// servePlan handles a request for a plan that leaves the choice of model to Orca.
-// The plan model gets it. If that fails before replying, the request goes where it
-// would without a plan model. Use canPlan first.
-func (s *Server) servePlan(w http.ResponseWriter, r *http.Request, req geminiRequest) {
-	s.logger.Info("Choosing a model", "app", req.app.Name, "plan_model", s.planModel, "reason", "the app is planning")
-	if _, ok := prices.GeminiModel(s.planModel); !ok {
-		s.serveTranslated(w, r, req, s.planWithOpenRouter)
-		return
-	}
-	s.sendToEither(w, r, func(w http.ResponseWriter, r *http.Request) {
-		s.sendToGemini(w, r, req, s.planModel)
-	}, func(w http.ResponseWriter, r *http.Request) {
-		s.serveTranslated(w, r, req, s.serveAuto)
-	})
-}
-
-// planWithOpenRouter is servePlan for a plan model that needs a translation.
-func (s *Server) planWithOpenRouter(w http.ResponseWriter, r *http.Request, req appRequest) {
-	planReq := req
-	var err error
-	planReq.body, err = withModel(req.body, s.planModel)
-	if err != nil {
-		writeError(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.sendToEither(w, r, func(w http.ResponseWriter, r *http.Request) {
-		s.sendToOpenRouter(w, r, planReq, s.planModel)
-	}, func(w http.ResponseWriter, r *http.Request) {
-		if s.planModel == s.openRouterModels[0] {
-			s.sendToLocal(w, r, req) // serveAuto could try the plan model again
-			return
-		}
-		s.serveAuto(w, r, req)
-	})
-}
-
-// canPlan reports whether app may use the plan model, and Orca can pay for it.
-func (s *Server) canPlan(app keys.App) bool {
-	if s.planModel == "" || !app.AllowCloud || app.Name == "" || s.ledger == nil {
-		return false
-	}
-	if _, ok := prices.GeminiModel(s.planModel); ok {
-		return s.geminiKey != ""
-	}
-	return s.openRouterKey != "" && slices.Contains(s.openRouterModels, s.planModel)
-}
 
 // isPlanning reports whether a request in Gemini's format is part of making a plan,
 // going by how the Antigravity CLI writes down what its user typed. In plan mode,
 // that starts with "/plan".
 //
-// Only the user may ask for a plan, because the plan model can cost money. Text from
+// Only the user may ask for a plan, because a higher tier can cost money. Text from
 // files and tools arrives in other places. Agents that a script started are the
 // exception: their prompts look like the user's, but they have a tool to hand in
 // their result.

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httputil"
-	"slices"
 	"strings"
 
 	"github.com/ausosagie/orca/internal/keys"
@@ -57,31 +56,52 @@ func (s *Server) serveGemini(w http.ResponseWriter, r *http.Request, app keys.Ap
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	req := geminiRequest{app: app, body: body, requested: model, method: method}
-	switch {
-	case model == router.BatchModel:
-		s.serveTranslated(w, r, req, s.sendToLocal)
-	case model == router.AutoModel && s.canPlan(app) && isPlanning(body):
-		s.servePlan(w, r, req)
-	case model == router.AutoModel:
-		s.serveTranslated(w, r, req, s.serveAuto)
-	case slices.Contains(s.openRouterModels, model):
-		s.serveTranslated(w, r, req, func(w http.ResponseWriter, r *http.Request, translated appRequest) {
-			s.sendToOpenRouter(w, r, translated, model)
-		})
-	default:
-		s.sendToGemini(w, r, req, model)
+	if isClaudeModel(model) && hasCredential(r.Header) {
+		// The app wants this model itself, but Anthropic doesn't take this format.
+		writeUnknownModel(w, r, model)
+		return
 	}
+	need, ok := s.readNeed(app, model)
+	if !ok {
+		writeUnknownModel(w, r, model)
+		return
+	}
+	if (model == anyModel || model == autoModel) && isPlanning(body) {
+		need.Tier = max(need.Tier, router.TierHigh)
+	}
+
+	req := geminiRequest{app: app, body: body, requested: model, method: method}
+	poolReq := poolRequest{app: app, requested: model, need: need, body: body}
+	translated, translateErr := translateGemini(req)
+	if translateErr == nil {
+		poolReq.body = translated.Body // conversations are recognized in this format
+	} else {
+		// The reason can quote the prompt, so only the app gets it.
+		s.logger.Warn("A request can't be translated, so only Google can take it", "app", app.Name, "model", model)
+	}
+	poolReq.checkFormat = func(provider string) error {
+		if provider == router.Gemini {
+			return nil
+		}
+		return translateErr
+	}
+	poolReq.send = func(w http.ResponseWriter, r *http.Request, m router.Model) {
+		if m.Provider == router.Gemini {
+			s.sendToGemini(w, r, req, m.Name)
+			return
+		}
+		s.sendTranslated(w, r, req, translated, m)
+	}
+	s.servePool(w, r, poolReq)
 }
 
 // sendToGemini sends a request to one of Google's models, which Orca pays for. It
 // forwards the body unchanged except for sessionField.
 func (s *Server) sendToGemini(w http.ResponseWriter, r *http.Request, req geminiRequest, model string) {
-	// This comes first because the model's name could be any text until then, and
-	// the next checks log it.
+	// Names in the pool have known prices, but Orca must never pay without one.
 	gemini, ok := prices.GeminiModel(model)
 	if !ok {
-		writeError(w, r, http.StatusForbidden, fmt.Sprintf("Orca doesn't know the price of %q, so it can't pay for it within a spending limit, other available models: %s", model, s.availableModels(router.AutoModel, router.BatchModel)))
+		writeError(w, r, http.StatusForbidden, fmt.Sprintf("Orca doesn't know the price of %q, so it can't pay for it within a spending limit", model))
 		return
 	}
 	if !req.app.AllowCloud {
@@ -137,24 +157,20 @@ func (s *Server) sendToGemini(w http.ResponseWriter, r *http.Request, req gemini
 	})
 }
 
-// serveTranslated handles a request in Gemini's format for a model that doesn't
-// accept it. From here on, it is like any other request in Anthropic's format, so
-// the same checks apply. send passes the translation on, and gets the reply.
-func (s *Server) serveTranslated(w http.ResponseWriter, r *http.Request, req geminiRequest, send func(http.ResponseWriter, *http.Request, appRequest)) {
-	var translated *translate.Gemini
+// translateGemini translates a request for models that don't accept Gemini's format.
+func translateGemini(req geminiRequest) (*translate.Gemini, error) {
 	// Later checks can't find a repeated field, because the translation has only the
 	// last one.
-	err := checkUniqueFields(json.NewDecoder(bytes.NewReader(req.body)))
-	if err == nil {
-		translated, err = translate.FromGemini(req.body, req.requested, req.isStream())
+	if err := checkUniqueFields(json.NewDecoder(bytes.NewReader(req.body))); err != nil {
+		return nil, err
 	}
-	if err != nil {
-		// The reason can quote the prompt, so only the app gets it.
-		s.logger.Warn("Refused a request that can't be translated", "app", req.app.Name, "model", req.requested)
-		writeError(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
+	return translate.FromGemini(req.body, req.requested, req.isStream())
+}
 
+// sendTranslated sends the translation of a request in Gemini's format to a model, and
+// translates the reply. It is like any other request in Anthropic's format, so the
+// same checks apply.
+func (s *Server) sendTranslated(w http.ResponseWriter, r *http.Request, req geminiRequest, translated *translate.Gemini, m router.Model) {
 	out := r.Clone(r.Context())
 	out.URL.Path, out.URL.RawPath, out.URL.RawQuery = "/v1/messages", "", ""
 	out.Header = pickHeaders(r.Header, []string{"User-Agent"})
@@ -163,7 +179,7 @@ func (s *Server) serveTranslated(w http.ResponseWriter, r *http.Request, req gem
 	setBody(out, translated.Body)
 
 	reply := translated.Reply(w)
-	send(reply, out, appRequest{app: req.app, body: translated.Body, requested: req.requested, translated: true})
+	s.sendTo(reply, out, appRequest{app: req.app, body: translated.Body, requested: req.requested, translated: true}, m)
 	// This isn't deferred, because after a panic the reply is already cut off.
 	if err := reply.Finish(); err != nil {
 		s.logger.Warn("Reply was cut off", "app", req.app.Name, "model", req.requested)

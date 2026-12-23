@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ausosagie/orca/internal/keys"
+	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/usage"
+)
+
+// Like localPool and testPool, with the local model in LM Studio.
+var (
+	lmStudioPool     = []router.Model{{Name: "local", Provider: router.LMStudio, Tier: router.TierMedium}}
+	lmStudioAndCloud = append(slices.Clone(lmStudioPool), testPool[1])
 )
 
 func TestLMStudioBatchRouting(t *testing.T) {
@@ -52,7 +62,7 @@ func TestLMStudioBatchRouting(t *testing.T) {
 	server := New(Options{
 		AnthropicURL: anthropicURL,
 		LMStudioURL:  lmURL,
-		BatchModel:   "meta/muse-glimmer-1.5",
+		Models:       []router.Model{{Name: "meta/muse-glimmer-1.5", Provider: router.LMStudio, Tier: router.TierLow}},
 		Keys:         newKeyStore(t),
 		Usage:        usage.NewLog(usageDir),
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -190,7 +200,7 @@ func TestLMStudioContextIsCheckedEachTime(t *testing.T) {
 	server := httptest.NewServer(New(Options{
 		AnthropicURL: mustParseURL(t, "http://127.0.0.1:1"),
 		LMStudioURL:  lm.url,
-		BatchModel:   "local",
+		Models:       lmStudioPool,
 		Keys:         newKeyStore(t),
 		Logger:       slog.New(slog.DiscardHandler),
 	}))
@@ -233,27 +243,36 @@ func TestLMStudioContextIsCheckedEachTime(t *testing.T) {
 func TestLMStudioRefusesLocalOnlyKey(t *testing.T) {
 	lm := newFakeLMStudio(t) // nothing is loaded, so a refusal must come before loading
 	orca := startPaidOrca(t, 10, 10, func(o *Options) {
-		o.LMStudioURL = lm.url
+		o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud
 		o.FastModel = "local"
 		o.MaxWait = 5 * time.Second
 	})
 	const gemini = `{"contents":[{"role":"user","parts":[{"text":"secret"}]}]}`
 	const claude = `{"model":"claude-haiku-5-5","max_tokens":10,"messages":[{"role":"user","content":"secret"}]}`
-	for _, test := range []struct{ name, path, body string }{
+	for _, test := range []struct {
+		name, path, body string
+		ownKey           bool // whether the app also has its own key for Anthropic
+	}{
 		{name: "openai_batch", path: "/v1/chat/completions", body: `{"model":"orca/batch","messages":[{"role":"user","content":"secret"}]}`},
 		{name: "openai_auto", path: "/v1/chat/completions", body: autoBody},
 		{name: "anthropic_batch", path: "/v1/messages", body: `{"model":"orca/batch","max_tokens":10,"messages":[{"role":"user","content":"secret"}]}`},
 		{name: "anthropic_auto", path: "/v1/messages", body: autoBody},
 		{name: "gemini_batch", path: "/v1beta/models/orca/batch:generateContent", body: gemini},
 		{name: "gemini_auto_stream", path: "/v1beta/models/orca/auto:streamGenerateContent?alt=sse", body: gemini},
+		{name: "openai_low", path: "/v1/chat/completions", body: chatAs("orca/low")},
+		{name: "openai_above_every_tier", path: "/v1/chat/completions", body: chatAs("orca/max")},
 		{name: "side_request", path: "/v1/messages", body: claude},
+		{name: "side_request_with_own_key", path: "/v1/messages", body: claude, ownKey: true},
 	} {
 		header := map[string]string{"Authorization": "Bearer " + orca.localKey, classHeader: "auxiliary"}
+		if test.ownKey {
+			header = map[string]string{keyHeader: orca.localKey, "X-Api-Key": "own-key", classHeader: "auxiliary"}
+		}
 		resp, reply := post(t, orca.address+test.path, test.body, header)
 		if resp.StatusCode != http.StatusForbidden || !strings.Contains(reply, "local-only") {
 			t.Errorf("%s: reply = %d %s, want %d saying local-only", test.name, resp.StatusCode, reply, http.StatusForbidden)
 		}
-		if strings.Contains(reply, "available") {
+		if strings.Contains(reply, "available") || strings.Contains(reply, "orca/") {
 			t.Errorf("%s: reply = %s, want it not to suggest a model that is refused too", test.name, reply)
 		}
 	}
@@ -265,9 +284,85 @@ func TestLMStudioRefusesLocalOnlyKey(t *testing.T) {
 	}
 }
 
+// The pool leaves LM Studio out for these apps, but sending must not depend on that.
+func TestSendToLocalRefusesLocalOnlyApp(t *testing.T) {
+	lm := newFakeLMStudio(t, 1000)
+	orca := startAutoOrca(t, false, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioPool })
+	body := []byte(chatAs("local"))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	orca.server.sendToLocal(rec, req, appRequest{app: keys.App{Name: "private"}, body: body, requested: "local"}, orca.server.local["local"])
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("Status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+	if _, forwarded := lm.counts(); forwarded != 0 {
+		t.Errorf("LM Studio received %d requests, want 0", forwarded)
+	}
+}
+
+// The user can change the context in LM Studio before Orca loads the model again.
+func TestLMStudioContextAfterUnload(t *testing.T) {
+	for _, name := range []string{"orca/batch", "orca"} {
+		t.Run(name, func(t *testing.T) {
+			lm := newFakeLMStudio(t)
+			lm.loadContext = 200
+			orca := startAutoOrca(t, false, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
+			if err := orca.server.local["local"].measure(t.Context()); err != nil {
+				t.Fatalf("Measuring the fake local model: %v", err)
+			}
+			lm.mu.Lock()
+			lm.copies, lm.loadContext = nil, 8000
+			lm.mu.Unlock()
+			body := `{"model":"` + name + `","messages":[{"role":"user","content":"` + long(200) + `"}]}`
+			if got := orca.ask(t, body); got != "local" {
+				t.Errorf("Answered by %s, want local, which would now load with a larger context", got)
+			}
+		})
+	}
+}
+
+// A cloud model that is busy doesn't make a prompt too long.
+func TestCloudErrorWithUnloadedLMStudio(t *testing.T) {
+	lm := newFakeLMStudio(t)
+	orca := startAutoOrca(t, false, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
+	if err := orca.server.local["local"].measure(t.Context()); err != nil {
+		t.Fatalf("Measuring the fake local model: %v", err)
+	}
+	lm.set()
+	before, _ := lm.counts()
+	orca.cloud.handle = replyWith(http.StatusTooManyRequests, "application/json", `{"error":{"message":"busy"}}`)
+	body := chat(strings.Repeat("long ", 1500))
+	for range 2 {
+		resp, reply := orca.post(t, "/v1/chat/completions", body)
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("Reply = %d %s, want the cloud model's %d", resp.StatusCode, reply, http.StatusTooManyRequests)
+		}
+	}
+	if loads, _ := lm.counts(); loads != before {
+		t.Errorf("Orca loaded the local model %d times, want 0", loads-before)
+	}
+}
+
+func TestConversationWaitsForLoadTime(t *testing.T) {
+	lm := newFakeLMStudio(t, 1000) // loaded, so measuring can't tell how long loading takes
+	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
+	lm.set()
+	if got := orca.ask(t, chat("Start")); got != "cloud" {
+		t.Fatalf("With the load time unknown: answered by %s, want cloud", got)
+	}
+	for start := time.Now(); !orca.server.local["local"].isMeasured(true) || orca.server.localRequests.Load() > 0; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("Orca did not measure the load time within 5s")
+		}
+	}
+	if got := orca.ask(t, chat("Start", "OK", "Next")); got != "local" {
+		t.Errorf("With the load time known: answered by %s, want local", got)
+	}
+}
+
 func TestLMStudioAuto(t *testing.T) {
 	lm := newFakeLMStudio(t, 1000) // loaded before Orca measures it
-	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL = lm.url })
+	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
 	if got := orca.ask(t, chat("Loaded")); got != "local" {
 		t.Errorf("with the model loaded, answered by %s, want local", got)
 	}
@@ -311,7 +406,7 @@ func TestLMStudioAuto(t *testing.T) {
 func TestLMStudioAutoWithSlowLoad(t *testing.T) {
 	lm := newFakeLMStudio(t)
 	lm.loadSeconds = 10
-	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL = lm.url })
+	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
 	lm.set()
 	before, _ := lm.counts()
 	if got := orca.ask(t, chat("Unloaded")); got != "cloud" {
@@ -324,7 +419,7 @@ func TestLMStudioAutoWithSlowLoad(t *testing.T) {
 
 func TestLMStudioAutoAfterFailedLoad(t *testing.T) {
 	lm := newFakeLMStudio(t, 1000)
-	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL = lm.url })
+	orca := startAutoOrca(t, true, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
 	lm.mu.Lock()
 	lm.copies, lm.loadStatus = nil, http.StatusInsufficientStorage
 	lm.mu.Unlock()
@@ -349,7 +444,7 @@ func TestLMStudioAutoAfterFailedLoad(t *testing.T) {
 
 func TestDraftModelIsRefused(t *testing.T) {
 	lm := newFakeLMStudio(t, 8000)
-	orca := startPaidOrca(t, 10, 10, func(o *Options) { o.LMStudioURL = lm.url })
+	orca := startPaidOrca(t, 10, 10, func(o *Options) { o.LMStudioURL, o.Models = lm.url, lmStudioAndCloud })
 	for _, field := range []string{"draft_model", "Draft_Model"} {
 		resp, reply := orca.post(t, "/v1/chat/completions", `{"model":"orca/batch","`+field+`":"other","messages":[]}`)
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(reply, "draft_model") {
@@ -387,7 +482,7 @@ func TestLMStudioFastModelAfterUnload(t *testing.T) {
 			orca := New(Options{
 				AnthropicURL:       anthropic.url,
 				LMStudioURL:        lm.url,
-				BatchModel:         "local",
+				Models:             lmStudioPool,
 				FastModel:          "local",
 				MaxWait:            5 * time.Second,
 				ForwardClaudeLogin: true,
@@ -452,7 +547,7 @@ func TestLMStudioFastModelAndReloadedContext(t *testing.T) {
 	server := New(Options{
 		AnthropicURL:       anthropic.url,
 		LMStudioURL:        mustParseURL(t, lmServer.URL),
-		BatchModel:         "liquid/lfm2.5-1.2b",
+		Models:             lmStudioPool,
 		FastModel:          "liquid/lfm2.5-1.2b",
 		MaxWait:            5 * time.Second,
 		ForwardClaudeLogin: true,

@@ -40,6 +40,24 @@ func waitForRecords(t *testing.T, dir string, n int) []usage.Record {
 	}
 }
 
+// waitForChoices is like waitForRecords for choices.
+func waitForChoices(t *testing.T, dir string, n int) []usage.Choice {
+	t.Helper()
+	month := time.Now().UTC().Format(usage.MonthFormat)
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		choices, unreadable, err := usage.ReadChoices(dir, month)
+		if err != nil {
+			t.Fatalf("Reading choices: %v", err)
+		}
+		if len(choices) == n && unreadable == 0 {
+			return choices
+		}
+		if len(choices) > n || time.Since(start) > 5*time.Second {
+			t.Fatalf("Orca saved %d choices, want %d", len(choices), n)
+		}
+	}
+}
+
 // startRecordingOrca runs Orca with OpenRouter, a local model and usage records
 // in the returned directory.
 func startRecordingOrca(t *testing.T, change func(*Options)) (orca paidOrca, dir string) {
@@ -164,17 +182,24 @@ data: [DONE]
 				t.Errorf("Record is wrong: %s", diff)
 			}
 
+			wantFiles := 1
+			if test.path != "/v1/messages" { // then Orca chose the model
+				waitForChoices(t, dir, 1)
+				wantFiles = 2
+			}
 			files, err := filepath.Glob(filepath.Join(dir, "*"))
-			if err != nil || len(files) != 1 {
-				t.Fatalf("Record files = %q, error %v, want 1 file", files, err)
+			if err != nil || len(files) != wantFiles {
+				t.Fatalf("Record files = %q, error %v, want %d", files, err, wantFiles)
 			}
-			content, err := os.ReadFile(files[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, secret := range []string{"private words", "own-key", orca.openKey, "anthropic-key", "openrouter-key"} {
-				if strings.Contains(string(content), secret) {
-					t.Errorf("Records contain %q:\n%s", secret, content)
+			for _, file := range files {
+				content, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, secret := range []string{"private words", "own-key", orca.openKey, "anthropic-key", "openrouter-key"} {
+					if strings.Contains(string(content), secret) {
+						t.Errorf("%s contains %q:\n%s", file, secret, content)
+					}
 				}
 			}
 		})
@@ -225,7 +250,7 @@ func TestFastReplyIsRecorded(t *testing.T) {
 				t.Fatalf("Creating a key: %v", err)
 			}
 			orca := New(Options{
-				AnthropicURL: anthropic.url, OllamaURL: ollama.url, BatchModel: "local", FastModel: "local", MaxWait: 5 * time.Second,
+				AnthropicURL: anthropic.url, OllamaURL: ollama.url, Models: localPool, FastModel: "local", MaxWait: 5 * time.Second,
 				Keys: store, Logger: slog.New(slog.DiscardHandler), Usage: usage.NewLog(dir),
 			})
 			if err := orca.MeasureLocalModels(t.Context()); err != nil {

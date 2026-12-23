@@ -4,7 +4,6 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -20,11 +19,9 @@ func TestServeRejectsLeftoverArguments(t *testing.T) {
 }
 
 func TestServeRejectsCloudModels(t *testing.T) {
-	for _, flag := range []string{"-batch_model=gemma4:cloud", "-fast_model=gemma4:cloud"} {
-		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), flag})
-		if err == nil || !strings.Contains(err.Error(), "cloud service") {
-			t.Errorf("serve(%s) = %v, want a cloud service error", flag, err)
-		}
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-fast_model=gemma4:cloud"})
+	if err == nil || !strings.Contains(err.Error(), "cloud service") {
+		t.Errorf("serve(-fast_model=gemma4:cloud) = %v, want a cloud service error", err)
 	}
 }
 
@@ -73,16 +70,16 @@ func TestServeRejectsLMStudioElsewhere(t *testing.T) {
 }
 
 func TestServeRejectsBothLocalBackends(t *testing.T) {
-	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=http://127.0.0.1:11434", "-lmstudio_url=http://127.0.0.1:1234", "-batch_model=meta/muse-glimmer-1.5"})
+	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-ollama_url=http://127.0.0.1:11434", "-lmstudio_url=http://127.0.0.1:1234"})
 	if err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Errorf("serve with both -ollama_url and -lmstudio_url = %v, want an error saying not both", err)
 	}
 }
 
-func TestServeRequiresBatchModelWithLMStudio(t *testing.T) {
+func TestServeRequiresModelsWithLMStudio(t *testing.T) {
 	err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-lmstudio_url=http://127.0.0.1:1234"})
-	if err == nil || !strings.Contains(err.Error(), "batch_model") {
-		t.Errorf("serve with -lmstudio_url and no -batch_model = %v, want an error mentioning batch_model", err)
+	if err == nil || !strings.Contains(err.Error(), "set models") {
+		t.Errorf("serve with -lmstudio_url and no models = %v, want an error that says to set them", err)
 	}
 }
 
@@ -94,22 +91,22 @@ func TestServeLMStudioFromSettingsFile(t *testing.T) {
 	}{
 		{
 			name:     "both_addresses_set",
-			settings: "ollama_url: http://127.0.0.1:11434\nlmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			settings: "ollama_url: http://127.0.0.1:11434\nlmstudio_url: http://127.0.0.1:1234\nmodels: [{name: meta/muse-glimmer-1.5, provider: lmstudio, tier: low}]\n",
 			wantErr:  "not both",
 		},
 		{
-			name:     "missing_batch_model",
+			name:     "missing_models",
 			settings: "lmstudio_url: http://127.0.0.1:1234\n",
-			wantErr:  "batch_model",
+			wantErr:  "set models",
 		},
 		{
-			name:     "empty_batch_model",
-			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: \"\"\n",
-			wantErr:  "batch_model",
+			name:     "old_batch_model",
+			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			wantErr:  `- {name: "meta/muse-glimmer-1.5", provider: lmstudio, tier: low}`,
 		},
 		{
 			name:     "valid_lmstudio_settings",
-			settings: "lmstudio_url: http://127.0.0.1:1234\nbatch_model: meta/muse-glimmer-1.5\n",
+			settings: "lmstudio_url: http://127.0.0.1:1234\nmodels: [{name: meta/muse-glimmer-1.5, provider: lmstudio, tier: low}]\n",
 			wantErr:  "invalid port", // from -port=-1, so validation passed
 		},
 	}
@@ -141,11 +138,6 @@ func TestServeRejectsUnsafeOpenRouterSettings(t *testing.T) {
 		{name: "limit_not_a_number", flag: "-monthly_limit=NaN", wantErr: "invalid -monthly_limit"},
 		{name: "huge_limit", flag: "-monthly_limit=100000", wantErr: "invalid -monthly_limit"},
 		{name: "negative_app_limit", flag: "-monthly_limit_per_app=-1", wantErr: "invalid -monthly_limit_per_app"},
-		{name: "model_without_author", flag: "-openrouter_models=gpt-5-mini", wantErr: "not the full name"},
-		{name: "local_model_name", flag: "-openrouter_models=orca/batch", wantErr: "not the full name"},
-		{name: "model_with_preset", flag: "-openrouter_models=openai/gpt-5-mini@preset/x", wantErr: "not the full name"},
-		{name: "router", flag: "-openrouter_models=openai/gpt-5-mini,openrouter/auto", wantErr: "different models"},
-		{name: "alias", flag: "-openrouter_models=~openai/gpt-latest", wantErr: "different models"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -223,60 +215,6 @@ func TestSpendingLimits(t *testing.T) {
 	}
 }
 
-func TestParseOpenRouterModels(t *testing.T) {
-	for list, want := range map[string][]string{
-		"":                             nil,
-		"openai/gpt-5-mini":            {"openai/gpt-5-mini"},
-		" a/b , c/d:free,, ":           {"a/b", "c/d:free"},
-		"qwen/qwen3-coder,z-ai/glm-5 ": {"qwen/qwen3-coder", "z-ai/glm-5"},
-	} {
-		got, err := parseOpenRouterModels(list)
-		if err != nil || !slices.Equal(got, want) {
-			t.Errorf("parseOpenRouterModels(%q) = %q, %v, want %q", list, got, err, want)
-		}
-	}
-}
-
-func TestServeRejectsUnknownPlanModels(t *testing.T) {
-	for _, model := range []string{"gemini-9", "gemini-4-hydrogen-high", "claude-opus-5-6", "orca/batch", "maker/other"} {
-		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-openrouter_models=maker/model", "-plan_model=" + model})
-		if err == nil || !strings.Contains(err.Error(), "invalid -plan_model") || !strings.Contains(err.Error(), model) {
-			t.Errorf("serve with plan model %s = %v, want an error that names it", model, err)
-		}
-	}
-	for _, model := range []string{"", "gemini-4-hydrogen", "maker/model"} {
-		// The port is checked later, and stops Orca from starting.
-		err := serve([]string{"-port=-1", "-config_dir=" + t.TempDir(), "-openrouter_models=maker/model", "-plan_model=" + model})
-		if err == nil || !strings.Contains(err.Error(), "invalid port") {
-			t.Errorf("serve with plan model %q = %v, want only an error about the port", model, err)
-		}
-	}
-}
-
-func TestPlanModelNeeds(t *testing.T) {
-	tests := []struct {
-		name                         string
-		model, geminiKey, openRouter string
-		hasLimit                     bool
-		want                         string
-	}{
-		{name: "not_set"},
-		{name: "gemini", model: "gemini-4-hydrogen", geminiKey: "key", hasLimit: true},
-		{name: "openrouter", model: "maker/model", openRouter: "key", hasLimit: true},
-		{name: "gemini_with_the_other_key", model: "gemini-4-hydrogen", openRouter: "key", hasLimit: true, want: "GEMINI_API_KEY"},
-		{name: "openrouter_with_the_other_key", model: "maker/model", geminiKey: "key", hasLimit: true, want: "OPENROUTER_API_KEY"},
-		{name: "no_limit", model: "gemini-4-hydrogen", geminiKey: "key", want: "monthly_limit"},
-		{name: "nothing", model: "gemini-4-hydrogen", want: "GEMINI_API_KEY and monthly_limit"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if got := planModelNeeds(test.model, test.geminiKey, test.openRouter, test.hasLimit); got != test.want {
-				t.Errorf("planModelNeeds(%q, %q, %q, %t) = %q, want %q", test.model, test.geminiKey, test.openRouter, test.hasLimit, got, test.want)
-			}
-		})
-	}
-}
-
 func TestServeReadsSettingsFile(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -285,6 +223,12 @@ func TestServeReadsSettingsFile(t *testing.T) {
 	}{
 		{name: "setting_is_used", settings: "fast_model: gemma4:cloud", wantErr: "cloud service"},
 		{name: "config_dir", settings: "config_dir: /elsewhere", wantErr: "unknown setting"},
+		{name: "strategy", settings: "strategy: cheap", wantErr: "invalid -strategy"},
+		{name: "pool_is_checked", settings: "models: [{name: gemma4:cloud, provider: ollama, tier: low}]", wantErr: "cloud service"},
+		{name: "old_setting", settings: "batch_model: gemma4:26b", wantErr: `- {name: "gemma4:26b", provider: ollama, tier: low}`},
+		// The port is checked last, so everything else was accepted.
+		{name: "pool", settings: "strategy: local\nmodels: [{name: gemma4, provider: ollama, tier: low}]\napps: {a: {tier: low}}", wantErr: "invalid port"},
+		{name: "nothing", wantErr: "invalid port"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

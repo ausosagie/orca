@@ -45,7 +45,7 @@ func valueTokens(value any, mayHaveImages bool) int {
 		tokens := 1
 		for name, item := range value {
 			switch {
-			case isImage && (name == "source" || name == "image_url"):
+			case isImage && (name == "source" || name == "image_url"), mayHaveImages && (name == "inlineData" || name == "inline_data"): // the last two are Gemini's
 				tokens += imageTokens
 			case name == "input" || name == "tools": // a tool's own data
 				tokens += 2 + textTokens(name) + valueTokens(item, false)

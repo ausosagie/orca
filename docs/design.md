@@ -172,7 +172,7 @@ These choices leave room for sharing with other people later:
 - Never use a model that isn't in the pool, except when an app pays for Claude itself, or names a Claude model that Orca's own Anthropic key pays for.
 - Refuse a model name Orca doesn't recognize. A mistyped local model must not send a private prompt to the cloud.
 - Refuse requests when a check can't be completed, such as when the app key file is damaged. A lost setting must mean less access, not more.
-- Never store or log text from prompts and replies.
+- Never store or log text from prompts and replies. That includes errors from Go that quote a broken reply, because a server may repeat the prompt in it. Errors that Ollama, LM Studio or OpenRouter report to Orca's own questions, such as which models are loaded, do go to the log, but not to apps.
 - Never store or log credentials. Orca keeps only hashes of its own app keys.
 - Never pass an Orca key to a provider, or one provider's credential to another.
 - Use Orca's own provider keys only for apps that have an Orca key.

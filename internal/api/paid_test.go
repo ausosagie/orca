@@ -20,6 +20,7 @@ import (
 
 	"github.com/ausosagie/orca/internal/atomicfile"
 	"github.com/ausosagie/orca/internal/prices"
+	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/spending"
 )
 
@@ -54,6 +55,13 @@ data: {"type":"message_stop"}
 `
 )
 
+// testPool has a model on this device and a better one in the cloud, so naming the
+// cloud model leaves no other choice.
+var testPool = []router.Model{
+	{Name: "local", Provider: router.Ollama, Tier: router.TierMedium},
+	{Name: paidModel, Provider: router.OpenRouter, Tier: router.TierHigh},
+}
+
 // newLedger returns a Ledger with nothing spent and limits in US dollars.
 func newLedger(t *testing.T, total, perApp float64) *spending.Ledger {
 	t.Helper()
@@ -72,6 +80,7 @@ func openLedger(t *testing.T, dir string, total, perApp float64) *spending.Ledge
 
 // paidOrca is a running Orca server that may use OpenRouter, and has two apps.
 type paidOrca struct {
+	server            *Server
 	address           string
 	cloud             *paidProvider
 	openKey, localKey string
@@ -166,24 +175,24 @@ func startPaidOrca(t *testing.T, total, perApp float64, change func(*Options)) p
 	address := mustParseURL(t, cloud.URL)
 	logs := new(logBuffer)
 	opts := Options{
-		AnthropicURL:     address,
-		OllamaURL:        address,
-		BatchModel:       "local",
-		Keys:             store,
-		AnthropicKey:     "anthropic-key",
-		OpenRouterURL:    address,
-		OpenRouterKey:    "openrouter-key",
-		OpenRouterModels: []string{paidModel},
-		Ledger:           openLedger(t, dir, total, perApp),
-		Logger:           slog.New(slog.NewTextHandler(logs, nil)),
+		AnthropicURL:  address,
+		OllamaURL:     address,
+		Models:        testPool,
+		Keys:          store,
+		AnthropicKey:  "anthropic-key",
+		OpenRouterURL: address,
+		OpenRouterKey: "openrouter-key",
+		Ledger:        openLedger(t, dir, total, perApp),
+		Logger:        slog.New(slog.NewTextHandler(logs, nil)),
 	}
 	if change != nil {
 		change(&opts)
 	}
-	server := httptest.NewServer(New(opts))
+	handler := New(opts)
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	return paidOrca{
-		address: server.URL, cloud: cloud, openKey: openKey, localKey: localKey, logs: logs,
+		server: handler, address: server.URL, cloud: cloud, openKey: openKey, localKey: localKey, logs: logs,
 		spendingFile: filepath.Join(dir, "spending.json"),
 	}
 }
@@ -348,14 +357,14 @@ func TestRefusedPaidRequests(t *testing.T) {
 		wantStatus  int
 		wantMessage string
 	}{
-		{name: "model_not_allowed", body: `{"model":"maker/other","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "available: orca/auto, orca/batch, maker/model"},
+		{name: "model_not_allowed", body: `{"model":"maker/other","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "unknown model"},
 		{name: "model_not_allowed_in_other_format", path: "/v1/messages", body: `{"model":"maker/other","max_tokens":10,"messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "unknown model"},
-		{name: "variant_not_allowed", body: `{"model":"maker/model:online","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "not available"},
+		{name: "variant_not_allowed", body: `{"model":"maker/model:online","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "unknown model"},
 		{name: "local_only_app", body: paidBody, localOnly: true, wantStatus: http.StatusForbidden, wantMessage: "local-only"},
 		{name: "no_openrouter_key", change: func(o *Options) { o.OpenRouterKey = "" }, body: paidBody, wantStatus: http.StatusForbidden, wantMessage: "OPENROUTER_API_KEY"},
 		{name: "no_limit", change: func(o *Options) { o.Ledger = nil }, body: paidBody, wantStatus: http.StatusForbidden, wantMessage: "monthly_limit"},
 		{name: "claude_without_limit", change: func(o *Options) { o.Ledger = nil }, path: "/v1/messages", body: claudeBody, wantStatus: http.StatusForbidden, wantMessage: "monthly_limit"},
-		{name: "claude_with_unknown_price", path: "/v1/messages", body: `{"model":"claude-new-9","max_tokens":10,"messages":[]}`, wantStatus: http.StatusForbidden, wantMessage: "price"},
+		{name: "claude_with_unknown_price", path: "/v1/messages", body: `{"model":"claude-opus-99","max_tokens":10,"messages":[]}`, wantStatus: http.StatusForbidden, wantMessage: "price"},
 		{name: "claude_without_max_tokens", path: "/v1/messages", body: `{"model":"claude-opus-5-5","messages":[]}`, wantStatus: http.StatusBadRequest, wantMessage: "max_tokens"},
 		{name: "claude_with_web_search", path: "/v1/messages", body: `{"model":"claude-opus-5-5","max_tokens":10,"messages":[],"tools":[{"type":"web_search_20250305"}]}`, wantStatus: http.StatusBadRequest, wantMessage: "web_search"},
 		{name: "over_app_limit", body: `{"model":"maker/model","max_tokens":3000,"messages":[]}`, wantStatus: http.StatusPaymentRequired, wantMessage: `$4.00 is left of app \"open\"'s monthly limit`},
@@ -513,7 +522,7 @@ func TestClaudeIsPaidWithOrcaKey(t *testing.T) {
 // belong to them don't apply.
 func TestOwnCredentialHasNoLimit(t *testing.T) {
 	orca := startPaidOrca(t, 0, 0, func(o *Options) { o.Ledger = nil })
-	resp, _ := post(t, orca.address+"/v1/messages", `{"model":"claude-new-9","speed":"fast"}`, map[string]string{
+	resp, _ := post(t, orca.address+"/v1/messages", `{"model":"claude-opus-99","speed":"fast"}`, map[string]string{
 		keyHeader: orca.openKey, "Authorization": "", "X-Api-Key": "app-key",
 	})
 	if resp.StatusCode != http.StatusOK {

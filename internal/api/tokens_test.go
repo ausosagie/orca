@@ -55,6 +55,16 @@ func TestEstimatedTokens(t *testing.T) {
 			body: `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + photo + `"}}]}]}`,
 			low:  imageTokens, high: imageTokens + 50,
 		},
+		{
+			name: "image_in_gemini_format",
+			body: `{"contents":[{"parts":[{"inlineData":{"mimeType":"image/heic","data":"` + photo + `"}}]}]}`,
+			low:  imageTokens, high: imageTokens + 50,
+		},
+		{
+			name: "image_in_gemini_tool_result",
+			body: `{"contents":[{"parts":[{"functionResponse":{"name":"f","parts":[{"inlineData":{"data":"` + photo + `"}}]}}]}]}`,
+			low:  imageTokens, high: imageTokens + 50,
+		},
 		{name: "tool_input_like_an_image", body: `{"messages":[{"content":[{"type":"tool_use","input":{"type":"image","source":"` + photo + `"}}]}]}`, low: 400_000, high: 2_000_000},
 		{name: "text_next_to_an_image", body: `{"messages":[{"content":[{"type":"image","source":{},"caption":"` + photo + `"}]}]}`, low: 400_000, high: 2_000_000},
 		{name: "text_that_mentions_an_image", body: `{"content":[{"type":"text","text":"` + photo + `"}]}`, low: 400_000, high: 2_000_000},

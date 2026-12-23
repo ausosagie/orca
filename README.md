@@ -1,6 +1,6 @@
 # Orca
 
-Orca is a local gateway for AI models. Your apps connect to one address on your computer, and Orca sends each request to a model on your own device ([Ollama](https://ollama.com), or [LM Studio](docs/apps.md#lm-studio)) or in the cloud (Anthropic, Google or [OpenRouter](https://openrouter.ai)).
+Orca is a local gateway for AI models. Your apps connect to one address on your computer, ask for one model called `orca`, and Orca picks a real one for each request: on your own device ([Ollama](https://ollama.com), or [LM Studio](docs/apps.md#lm-studio)) or in the cloud (Anthropic, Google or [OpenRouter](https://openrouter.ai)).
 
 It works with Claude Code, OpenClaw, the Antigravity CLI, and other apps that use the Anthropic, OpenAI or Gemini API and let you change its address.
 
@@ -8,10 +8,11 @@ It works with Claude Code, OpenClaw, the Antigravity CLI, and other apps that us
 
 ## What it does
 
-- **Mixes local and cloud models.** Background jobs can use a local model while your main work stays on Claude. A fast local model can also answer Claude Code's small side requests, such as naming a session.
+- **Picks the model.** You list your models and say how capable each one is. Orca uses the cheapest that is good enough and quick enough, or prefers local or stronger models if you like. It never uses a weaker model than the app asked for.
+- **Works beside Claude Code.** Claude Code can keep using Claude with its own account, while a fast local model answers its small side requests, such as naming a session.
 - **Keeps private work on your device.** Each app gets its own key, and Orca refuses cloud models to apps with a local-only key.
 - **Limits spending.** When Orca pays with its own API keys, it sets aside the most a request could cost before sending it, and refuses any that could go over your monthly limit.
-- **Shows where requests went.** `orca status` lists models, tokens, time and what Orca paid. Orca never saves text from prompts or replies.
+- **Shows where requests went.** `orca status` lists models, tokens, time and what Orca paid, and `orca explain` shows why Orca chose each model. Orca never saves text from prompts or replies.
 
 ```
 Claude Code ─────┐                                  ┌─> Ollama, on this device
@@ -50,13 +51,16 @@ Next, [connect your apps](docs/apps.md), which also covers app keys, settings an
 
 | The app asks for | Orca sends it to |
 |---|---|
-| `orca/batch` | Your chosen local model, never the cloud |
-| `orca/auto` | Your local model if it can answer in time, otherwise an OpenRouter model that you allowed |
-| `claude-...` | Anthropic |
+| `orca` | A model from your list, of tier `medium` or better. You can set another tier for each app |
+| `orca/low`, `orca/medium`, `orca/high`, `orca/max` | A model of at least that tier |
+| `orca/batch` | A local model, never the cloud |
+| A model in your list | That model, or another that is at least as capable. If you name a local one, the request never goes to the cloud |
+| `claude-...`, with the app's own account or key | Anthropic, unchanged |
 | `claude-...`, for one of Claude Code's small side requests | A local model if you set one up and it can answer in time, otherwise Anthropic |
-| `gemini-...`, in Gemini's API format | Google |
-| An OpenRouter model that you allowed | OpenRouter |
+| `claude-...`, with only an Orca key | Anthropic if Orca has a key for it, otherwise a model of at least the same tier |
 | Anything else | Nowhere: the app gets an error |
+
+See [Letting Orca choose](docs/apps.md#letting-orca-choose) for the settings.
 
 ## Commands
 
@@ -65,10 +69,11 @@ Next, [connect your apps](docs/apps.md), which also covers app keys, settings an
 | `orca serve` | Runs the gateway. Add `-help` to see its settings |
 | `orca keys create\|list\|delete` | Manages the apps' keys |
 | `orca status` | Shows spending and where requests went |
+| `orca explain` | Shows why Orca chose each model |
 
 ## What's next
 
-With `orca/auto`, Orca chooses between one local model and one OpenRouter model. It can't yet include Claude in that choice, compare more models, or queue local requests. After that come several devices working together, and later a web interface. See the [full plan](docs/design.md#build-order).
+Orca can't yet include Claude in its choice. That comes next, so that Claude Code can also use the other models. After that come several devices working together, and later a web interface. See the [full plan](docs/design.md#build-order).
 
 ## Learn more
 

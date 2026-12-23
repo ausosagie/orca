@@ -7,9 +7,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,8 +22,8 @@ import (
 // have credentials for another provider, or turn on features that cost more.
 var openRouterHeaders = []string{"Accept", "Anthropic-Version", "Content-Type", "User-Agent"}
 
-// sendToOpenRouter sends a request to a model that the user has allowed. Orca
-// pays for it.
+// sendToOpenRouter sends a request to a model in the pool, which the request must name
+// already. Orca pays for it.
 func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, req appRequest, model string) {
 	if !req.app.AllowCloud {
 		s.refuseCloud(w, r, req.app, model)
@@ -53,7 +51,11 @@ func (s *Server) sendToOpenRouter(w http.ResponseWriter, r *http.Request, req ap
 	}
 	if err != nil {
 		s.logger.Error("Checking the price of a model", "model", model, "error", err)
-		writeError(w, r, http.StatusBadGateway, "could not check the price: "+err.Error())
+		reason := err.Error()
+		if errors.Is(err, prices.ErrLookup) {
+			reason = prices.ErrLookup.Error() + " failed, see Orca's log" // not what the server wrote
+		}
+		writeError(w, r, http.StatusBadGateway, "could not check the price: "+reason)
 		return
 	}
 	body, limit := req.body, defaultOutput(rates, estimatedTokens(req.body))
@@ -271,9 +273,4 @@ func (s *Server) settle(reservation *spending.Reservation, req paidRequest, doll
 	}
 	s.logger.Info("Request paid", "app", req.app, "model", req.model, "cost", cost)
 	return cost
-}
-
-// availableModels lists the models an app can ask for in a message to its user.
-func (s *Server) availableModels(others ...string) string {
-	return strings.Join(slices.Concat(others, s.openRouterModels), ", ")
 }

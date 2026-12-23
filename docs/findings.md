@@ -115,7 +115,7 @@ Added during Phase 1, on 2026-12-22, with `agy` 1.6.2. Orca translated between G
 
 ### Planning with another model
 
-The same `agy` in plan mode, with `plan_model: gemini-4-hydrogen`. The task was a small change to a Python file. One try, with Google and OpenRouter themselves.
+The same `agy` in plan mode, with Gemini 4 Hydrogen as the model for plans. The task was a small change to a Python file. One try, with Google and OpenRouter themselves.
 
 | Step | Model | Time | Requests | Prompt tokens | Cached | Cost |
 |---|---|---|---|---|---|---|

@@ -49,36 +49,65 @@ When an app has an Orca key and sends no Anthropic credential, Orca can pay with
 
 ## Settings
 
-Any `orca serve` flag can go in `orca.yaml` instead. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`, and on Windows it is `%LOCALAPPDATA%\orca\orca.yaml`. Flags on the command line win, and changes to the file apply after a restart.
+Settings are in `orca.yaml`. On a Mac the file is `~/Library/Application Support/orca/orca.yaml`, and on Windows it is `%LOCALAPPDATA%\orca\orca.yaml`. Changes apply after a restart. Any `orca serve` flag can go in the file too, and flags on the command line win.
 
 ```yaml
-batch_model: gemma4:26b-a4b-it-qat
+models:
+  - {name: "gemma4:26b-a4b-it-qat", provider: ollama, tier: low}
 batch_thinking: false
 ```
 
-- **`batch_model`** answers `orca/batch` requests. See [how two local models compare](findings.md#gemma-4-26b-compared-with-llama31).
+- **`models`** lists the models that Orca may use, and [how capable each one is](#letting-orca-choose). Without it, Orca uses only `llama3.1` from Ollama, with the tier `low`. See [how two local models compare](findings.md#gemma-4-26b-compared-with-llama31).
 - **`batch_thinking: false`** makes a model that thinks first answer sooner. It applies only to requests that don't use tools, because Gemma 4 can add stray text to its replies when it uses tools without thinking. Some models always think.
-- **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). [`orca/auto`](#letting-orca-choose) uses the same limit. Set it only if there is enough memory for both models.
+- **`fast_model`** lets a local model answer Claude Code's small side requests within `max_wait` (15 s by default). [The `economy` strategy](#letting-orca-choose) uses the same limit. Set it only if there is enough memory for both models.
+
+If your file still has `batch_model`, `openrouter_models` or `plan_model`, Orca doesn't start. It shows the lines for `models` that replace them, so that you can check the tiers.
 
 ## Letting Orca choose
 
-An app that asks for `orca/auto`, in either API format, leaves the choice to Orca. It picks between `batch_model` and **the first model in `openrouter_models`**:
+Apps ask for the model `orca`, and Orca picks one from your `models` for each request. You give every model a tier, which says how capable you think it is: `low`, `medium`, `high` or `max`.
 
-| Situation | Orca uses |
+```yaml
+strategy: economy
+models:
+  - {name: "gemma4:26b-a4b-it-qat", provider: ollama, tier: low}
+  - {name: deepseek/deepseek-v4.1-flash-1214, provider: openrouter, tier: medium}
+  - {name: gemini-4-hydrogen, provider: gemini, tier: high}
+apps:
+  openclaw: {tier: low}
+```
+
+Models from OpenRouter and Google need [a key and a spending limit](#paid-models-and-spending-limits). A Gemini model with the provider `gemini` works only for apps that use Gemini's API format. For other apps, add the model through OpenRouter.
+
+**The name that an app asks for sets the lowest tier that may answer:**
+
+| Name | Meaning |
 |---|---|
-| The app has a local-only key or no Orca key | The local model, always. With [LM Studio](#lm-studio), local-only keys are refused |
-| The Antigravity CLI is making a plan, and you set a [`plan_model`](#a-stronger-model-for-plans) | That model |
-| OpenRouter isn't set up | The local model |
-| The local model can start answering within `max_wait` | The local model |
-| The prompt is too long for it, it would take too long, or it is busy | OpenRouter |
-| The chosen model fails before it starts to answer | The other one, if the prompt fits |
+| `orca`, or `orca/auto` | The app's tier in `apps`, or else `medium` |
+| `orca/low`, `orca/medium`, `orca/high`, `orca/max` | At least that tier |
+| `orca/batch` | Any local model, never the cloud, however long it takes |
+| A cloud model in `models` | At least that model's tier. Another model can answer |
+| A local model in `models` | At least that model's tier, and only a local model |
+| `claude-...`, without a credential for Anthropic | Haiku is `low`, Sonnet `medium`, Opus `high`, Fable `max` |
+| `claude-...`, with the app's own credential | That Claude model. Orca passes the request on unchanged |
 
-- **A conversation stays with its model** until it no longer fits, because another model would have to read all of it again. Orca forgets this after an hour without requests, or when it restarts.
-- **OpenRouter answers the first requests after a start**, while Orca measures the local model. That loads the model, which can take a lot of memory.
-- **You can't tell beforehand where a request goes.** For private work, use `orca/batch` or a local-only key, with Ollama. [LM Studio](#lm-studio) may run a model on another device.
-- **Claude isn't one of the choices yet.** Don't put a Claude model first in `openrouter_models` either: it might reject a conversation that a local model started, because of the local model's thinking.
+**Among the models that are good enough, `strategy` decides:**
 
-`orca status` shows which models answered.
+| Strategy | Orca prefers |
+|---|---|
+| `economy` (default) | The cheapest one that can start within `max_wait`. Local models cost nothing |
+| `local` | A local model, even a slow one, then the cheapest in the cloud |
+| `quality` | The highest tier, then the cheapest |
+
+`apps` changes the tier or strategy for one app, by the name of its [key](#app-keys).
+
+- **A weaker model never steps in.** If a model fails before it starts to answer, Orca tries the others that are good enough. If none is left, the app gets an error. With only a `low` model in `models`, requests for `orca` are refused, so ask for `orca/low` or set the app's tier.
+- **A conversation stays with its model** until it no longer fits, because another model would have to read all of it again. If that model fails and another one takes over in time, the conversation stays with the new one. Orca forgets this after an hour without requests, or when it restarts.
+- **With `economy`, the cloud answers the first requests after a start**, and with `quality` too if the local model has the highest tier as well, while Orca measures the local model. That loads the model, which can take a lot of memory.
+- **You can't tell beforehand where a request goes.** For private work, use `orca/batch` or a local-only key, with Ollama. Apps without an Orca key also get only local models. [LM Studio](#lm-studio) may run a model on another device.
+- **Claude isn't one of the choices yet.** Don't add a Claude model through OpenRouter either: it might reject a conversation that a local model started, because of the local model's thinking.
+
+[`orca explain`](#why-orca-chose-a-model) shows what Orca chose and why.
 
 ## What Orca did
 
@@ -94,7 +123,18 @@ This shows whether Orca is running, what its own API keys spent, and where each 
 - **Token counts come from the model's provider.** Some apps don't ask for them when a reply is streamed in OpenAI's format, and they are unknown if a reply is cut off.
 - **Costs cover only what Orca paid**, not requests on an app's own credential.
 - **Limits are the ones that Orca last started with.** A limit of $0.00 means that it has none now, so it can't spend anything.
-- **To clear a month, delete its file** in the `usage` directory next to `orca.yaml`, such as `2026-12.jsonl`. That doesn't change what counts towards the spending limits.
+- **To clear a month, delete its two files** in the `usage` directory next to `orca.yaml`, such as `2026-12.jsonl` and `2026-12.choices.jsonl`. That doesn't change what counts towards the spending limits.
+
+### Why Orca chose a model
+
+```sh
+orca explain
+orca explain -n 20 -app openclaw
+```
+
+This shows the last requests for which Orca chose the model, 5 unless you say otherwise. For each it lists what the app asked for, the tier and strategy, and every model in the pool with what happened to it, such as `answered`, `below the tier` or `the prompt is too long`. Add `-month 2026-11` for another month.
+
+Requests that an app sends to Claude with its own credential aren't in it, because Orca chooses nothing there.
 
 ## Paid models and spending limits
 
@@ -121,13 +161,18 @@ if (cat $keyFile -ErrorAction Ignore) { "You already have a key for $provider" }
 }
 ```
 
-**2. Add the limits to `orca.yaml`,** and the OpenRouter models that apps may use:
+**2. Add the limits to `orca.yaml`,** and the OpenRouter and Gemini models that Orca may use, with the [tiers](#letting-orca-choose) that you give them:
 
 ```yaml
 monthly_limit: 5           # US dollars, for all apps together
 monthly_limit_per_app: 2   # US dollars, for each app
-openrouter_models: openai/gpt-5-mini, qwen/qwen3-coder-next
+models:
+  - {name: "gemma4:26b-a4b-it-qat", provider: ollama, tier: low}
+  - {name: qwen/qwen3-coder-next, provider: openrouter, tier: medium}
+  - {name: gemini-4-hydrogen, provider: gemini, tier: high}
 ```
+
+Claude can't be in the list yet. With an Anthropic key, Orca pays for the Claude model that an app names, if the app uses Anthropic's format.
 
 **3. Start Orca with the keys.** Leave out the ones that you don't have. The Gemini key is for apps that use Gemini's API format.
 
@@ -150,13 +195,13 @@ orca serve
 
 ### OpenRouter models
 
-An app asks for a model by its OpenRouter name, in either API format. It needs its own Orca key, and a local-only key can't use these models.
+Use a model's full OpenRouter name, such as `qwen/qwen3-coder-next`. An app needs its own Orca key to use these models, and a local-only key can't.
 
 **Free models** have names that end in `:free`. They still need an OpenRouter key and a `monthly_limit`. Without credits, OpenRouter allows 20 requests a minute and 50 a day, and apps such as Claude Code send several for each task. Check your OpenRouter privacy settings first, because some free providers may keep your prompts.
 
 ### How the limits work
 
-- **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. A request that doesn't fit gets an error (402). Orca never switches to another model instead, unless the app asked for [`orca/auto`](#letting-orca-choose).
+- **Before sending a request, Orca sets aside the most it could cost**, and corrects that when the reply ends. If it doesn't fit, Orca tries the next model that is good enough. If there is none, the app gets an error (402).
 - **A lower `max_tokens` sets less aside.** Without one, Orca allows for the longest reply the model can write. Requests for Gemini models must set `maxOutputTokens`.
 - **If a reply is cut off, the full amount set aside counts as spent**, because the real cost is unknown. This includes replies that you cancel.
 - **Requests are limited to text, images and tools that run in the app.** Orca refuses options that could add to the cost, such as web search, documents, backup models and faster processing.
@@ -202,17 +247,20 @@ For the **VS Code extension**, press Cmd+Shift+P (Ctrl+Shift+P on Windows) and c
 
 To copy the key without showing it, run `tr -d '\n' < ~/.orca-claude-code-key | pbcopy` on a Mac, or `cat ~/.orca-claude-code-key | Set-Clipboard` on Windows.
 
-### Claude Code with an OpenRouter model
+### Claude Code with other models
 
-To use an [OpenRouter model](#openrouter-models) instead of Claude, send only the Orca key and name the model.
+To use a model from [your list](#paid-models-and-spending-limits) instead of Claude, send only the Orca key. Claude Code then asks for Claude models, and Orca reads their names as tiers: Haiku is `low`, Sonnet `medium`, Opus `high` and Fable `max`. If Orca has an Anthropic key, it pays for those Claude models instead.
+
+You can also name a model or tier yourself, as here. Orca then uses that model or another one that is at least as capable.
 
 On a Mac:
 
 ```sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:4141 \
 ANTHROPIC_AUTH_TOKEN=$(cat ~/.orca-claude-code-key) \
-ANTHROPIC_MODEL=qwen/qwen3-coder-next \
-ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen/qwen3-coder-next claude
+ANTHROPIC_MODEL=orca/medium \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=orca/medium \
+CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 claude
 ```
 
 On Windows, in a new window:
@@ -220,8 +268,9 @@ On Windows, in a new window:
 ```powershell
 $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4141"
 $env:ANTHROPIC_AUTH_TOKEN = cat ~/.orca-claude-code-key
-$env:ANTHROPIC_MODEL = "qwen/qwen3-coder-next"
-$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "qwen/qwen3-coder-next"
+$env:ANTHROPIC_MODEL = "orca/medium"
+$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = "orca/medium"
+$env:CLAUDE_CODE_GATEWAY_HINT_HEADERS = "1"
 claude
 ```
 
@@ -231,7 +280,7 @@ Models differ in how well they use Claude Code's tools. See [what was tested](fi
 
 The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app has no setting for another address. Tested with `agy` 1.6.2. Only Gemini 4 Hydrogen was tested with Google itself, the others with a fake server.
 
-1. Start Orca with Google's key in `GEMINI_API_KEY`, and set a [spending limit](#paid-models-and-spending-limits).
+1. Start Orca with Google's key in `GEMINI_API_KEY`. Set a [spending limit](#paid-models-and-spending-limits), and add the Gemini models that you want to `models`.
 2. [Create a key](#app-keys) named `antigravity`.
 3. Add this to `~/.gemini/antigravity-cli/settings.json`, or create the file:
 
@@ -262,7 +311,7 @@ The Antigravity CLI (`agy`) can use Gemini models through Orca. The desktop app 
 
 ### Other models in the Antigravity CLI
 
-`agy` can also use `orca/batch`, `orca/auto` and the OpenRouter models that you allowed. Orca translates between their API format and Gemini's. This needs no Gemini key from Google, only steps 2 and 4 above.
+`agy` can also ask for `orca`, a tier such as `orca/high`, `orca/batch` or an OpenRouter model in your list. Orca translates between their API format and Gemini's. This needs no Gemini key from Google, only steps 2 and 4 above.
 
 `agy` must know each model's name. Add the ones that you want to `~/.gemini/antigravity-cli/settings.json`:
 
@@ -294,33 +343,26 @@ For another model, copy the `orca-auto` part, change its three names, and put th
 - **You can change models in the middle of a conversation**, also between a Gemini model and another one. Change between messages, not while `agy` is working.
 - **Orca refuses what it can't translate**, such as PDFs and web search, instead of leaving it out.
 - **Ollama ignores two settings:** a required reply format, and a rule that the model must or must not use a tool. A local model can still follow the prompt.
-- **Claude models aren't available in `agy`.**
+- **Claude models aren't available in `agy`.** Orca reads their names as tiers.
 
 ### A stronger model for plans
 
-With `orca/auto`, `agy` can plan with one model and do the work with another. Name the first one in `orca.yaml`, and restart Orca:
+While you plan in `agy`, a request for `orca` or `orca/auto` needs a model of tier `high` or better. So give your best model for plans the tier `high`, and the one for the work `medium`, as in [the example](#letting-orca-choose). The plan model can be from Google or OpenRouter, including a free one. Then choose `orca-auto` in `agy`:
 
-```yaml
-plan_model: gemini-4-hydrogen
-```
-
-It can be a Gemini model, or one of your `openrouter_models`, including a free one. A Gemini model needs `GEMINI_API_KEY`, and both kinds need a [spending limit](#paid-models-and-spending-limits). Then choose `orca-auto` in `agy`:
-
-| What you do in `agy` | Model |
+| What you do in `agy` | Lowest tier |
 |---|---|
-| Type in plan mode (Shift+Tab), or start a message with `/plan` | `plan_model` |
-| Comment on the plan in `/artifact`, or reject it | `plan_model` |
-| Approve the plan, or type outside plan mode | The usual choice of `orca/auto` |
+| Type in plan mode (Shift+Tab), or start a message with `/plan` | `high` |
+| Comment on the plan in `/artifact`, or reject it | `high` |
+| Approve the plan, or type outside plan mode | The app's own tier, or else `medium` |
 
-- **Every plan uses it**, also a simple one. For small changes, don't use plan mode.
+- **Every plan uses such a model**, also a simple one. For small changes, don't use plan mode.
 - **A small plan cost about $0.08** with Hydrogen, in 3 requests. Orca sets aside about $0.60 while each one runs.
-- **If the plan model fails or would pass a spending limit, `orca/auto` makes its usual choice.** The plan can then come from a weaker model. `orca status` and Orca's log show which one answered.
-- **Plans go to the cloud, even if the local model could make them.** An app with a local-only key still uses only the local model, or none with [LM Studio](#lm-studio).
-- **`"thinkingLevel"` in `agy`'s settings applies to Gemini plan models.** Other models decide for themselves how much to think.
-- **Comment on a plan before you type anything outside plan mode.** Orca takes such a message as the end of planning, so later comments go to the usual choice.
-- **Only you can ask for a plan.** Agents that `agy` starts by itself use the usual choice.
+- **If no `high` model can answer, there is no plan.** That happens if it fails, would pass a spending limit, or the app has a local-only key and no model in Ollama has that tier. `agy` then shows an error. To plan with a weaker model, ask for the plan outside plan mode.
+- **`"thinkingLevel"` in `agy`'s settings applies to Gemini models.** Other models decide for themselves how much to think.
+- **Comment on a plan before you type anything outside plan mode.** Orca takes such a message as the end of planning, so later comments use the app's own tier.
+- **Only you can ask for a plan.** Agents that `agy` starts by itself use the app's own tier.
 - **It only works in `agy`.** Claude Code has its own setting for this, `opusplan`.
-- **An update of `agy` could stop it from working**, because Orca recognizes plans by how `agy` writes them down. Plans would then use the usual choice.
+- **An update of `agy` could stop it from working**, because Orca recognizes plans by how `agy` writes them down. Plans would then use the app's own tier.
 
 ## Antigravity SDK
 
@@ -336,7 +378,7 @@ config = LocalOpenAIAgentConfig(
 ```
 
 - **Use `.lightweight()` with local models.** It shortens the SDK's instructions to about 5,000 tokens.
-- **`orca/auto` and OpenRouter models work the same way**, with a key that isn't local-only.
+- **`orca`, tiers and OpenRouter models work the same way**, with a key that isn't local-only.
 - **For Gemini models**, use `LocalAgentConfig` with the two environment variables from the [Antigravity CLI](#antigravity-cli). Tested only with a fake Gemini server. Orca removes the SDK's `sessionId` field, because Google doesn't say whether it affects the cost.
 
 ## OpenClaw
@@ -413,20 +455,21 @@ openclaw automations create "0 7 * * *" "Write a one-line reminder to review tod
 
 ## LM Studio
 
-Orca can use [LM Studio](https://lmstudio.ai) instead of Ollama for local models. Start LM Studio's local server, then set `lmstudio_url` and your model keys in `orca.yaml` (and restart Orca):
+Orca can use [LM Studio](https://lmstudio.ai) instead of Ollama for local models. Start LM Studio's local server, then set `lmstudio_url` and your models in `orca.yaml`, with `provider: lmstudio` and the names that LM Studio calls model keys. Restart Orca afterwards.
 
 ```yaml
 lmstudio_url: http://127.0.0.1:1234
-batch_model: meta/muse-glimmer-1.5
+models:
+  - {name: meta/muse-glimmer-1.5, provider: lmstudio, tier: low}
 fast_model: liquid/lfm2.5-1.2b
 ```
 
 - **Set either `ollama_url` or `lmstudio_url`,** not both. `lmstudio_url` must point to this device, without `/v1` at the end.
-- **`batch_model` is required.** There is no default model for LM Studio.
+- **`models` is required.** There is no default model for LM Studio. Models from Ollama can't be in it at the same time, but cloud models can. Each name can only be there once, even if LM Studio and OpenRouter use the same one.
 - **Turn off "Require Authentication"** in LM Studio's server settings, because Orca can't send its token.
-- **Prompts may leave this device.** With LM Link, LM Studio can run a model on a linked device, and Orca can't tell. So Orca refuses local-only keys, and `orca status` counts these requests separately. Other apps' prompts can leave this device through `orca/batch`, `orca/auto` and `fast_model`. Use Ollama for private work.
+- **Prompts may leave this device.** With LM Link, LM Studio can run a model on a linked device, and Orca can't tell. So Orca refuses local-only keys, and `orca status` counts these requests separately. Other apps' prompts can leave this device whenever Orca chooses a local model, also for `orca/batch`, and through `fast_model`. Use Ollama for private work.
 - **Orca uses a model as you loaded it,** and doesn't unload it. If several copies are loaded, it uses the one with the largest context. If none is, it loads one with LM Studio's settings for that model, which then stays loaded.
 - **`fast_model` works best if Orca loads it.** If it was already loaded when Orca started and is unloaded later, Claude answers the side requests until it is loaded again. The same happens if it takes longer than `max_wait` to load.
 - **Wait for a model that you load yourself.** Until it is ready, LM Studio reports a context size that isn't the real one, and Orca may refuse a long prompt that would fit.
 
-This was tested with the server in LM Studio Bionic 1.2.8 on a Mac, with a small model. LM Link, and `orca/auto` with a real OpenRouter model, were not.
+This was tested with the server in LM Studio Bionic 1.2.8 on a Mac, with a small model. LM Link, and choosing between LM Studio and a real OpenRouter model, were not. Since then, `models` replaced the setting for one local model, and that was tested only with a fake LM Studio.

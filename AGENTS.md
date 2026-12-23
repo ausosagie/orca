@@ -2,7 +2,7 @@
 
 Instructions for AI coding agents. People should start with the [README](README.md).
 
-Orca is a local gateway for AI models, written in Go. Apps connect to it as they would to Anthropic, OpenAI or Google, and it sends each request to a model on this device (Ollama) or in the cloud. It holds people's API keys and decides which prompts leave their device, so mistakes can leak private text or spend money.
+Orca is a local gateway for AI models, written in Go. Apps connect to it as they would to Anthropic, OpenAI or Google, and it picks a model for each request, on this device (Ollama or LM Studio) or in the cloud. It holds people's API keys and decides which prompts leave their device, so mistakes can leak private text or spend money.
 
 ## Read first
 
@@ -31,15 +31,15 @@ go test -count=1 ./e2e -apps -v                         # also the real apps on 
 
 1. `cmd/orca/serve.go` reads flags and `orca.yaml` (`internal/config`), and builds the server in `internal/api`.
 2. `api.go` refuses requests from web pages, takes the Orca key out of the headers or address, and looks up the app (`internal/keys`).
-3. One handler for each API format picks a destination by model name: `serveMessages` (Anthropic), `serveChatCompletions` (OpenAI) and `serveGemini` (Gemini).
-4. The request goes to one of these:
+3. One handler for each API format reads the model name: `serveMessages` (Anthropic), `serveChatCompletions` (OpenAI) and `serveGemini` (Gemini). In Anthropic's format, a request for Claude goes straight to `sendToAnthropic` if the app has its own credential or Orca has an Anthropic key.
+4. For any other, `readNeed` (`need.go`) turns the name, the app's settings and `isPlanning` (`plan.go`) into a `router.Need`: the lowest tier, whether it must stay local, and the strategy.
+5. `servePool` (`pool.go`) checks each model's access and price, `router.Rank` filters and orders them, `conversations.go` keeps a conversation with its model, and `attempt.go` tries them in order until one starts to reply. Each choice is recorded for `orca explain`.
+6. The request goes to one of these:
    - `sendToAnthropic`: byte for byte apart from the exceptions in `docs/design.md`, with the app's own credential, or paid for with Orca's key
    - `sendToLocal`: only if the whole prompt fits, because Ollama cuts long prompts without saying so. It refuses local-only apps if the local server is LM Studio
    - `sendToGemini`: paid for by Orca, and only for requests that are already in Gemini's format
    - `sendToOpenRouter`: paid for by Orca, and only for models that the user allowed
-   - `serveAuto` (`auto.go`): chooses between the local model and OpenRouter, and tries the other one if the first fails before replying
-   - `servePlan` (`plan.go`): the same, but tries `plan_model` first while the Antigravity CLI plans
-5. `meter.go` reads the reply as it passes, to record tokens (`internal/usage`) and the real cost.
+7. `meter.go` reads the reply as it passes, to record tokens (`internal/usage`) and the real cost.
 
 **Paid requests** go through `sendPaid` in `paid.go`. It first reserves the highest possible cost in `internal/spending`, then corrects it from the reply. `paidcheck.go` and `geminicheck.go` list the request fields that are known not to add cost, and refuse all others. When an app starts sending a new field, add it there only if it can't raise the price.
 

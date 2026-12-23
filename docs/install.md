@@ -61,7 +61,8 @@ This creates the settings file, and stops if there already is one:
 ```sh
 mkdir -p ~/Library/Application\ Support/orca
 (set -C; cat > ~/Library/Application\ Support/orca/orca.yaml <<'END'
-batch_model: gemma4:e4b-it-qat
+models:
+  - {name: "gemma4:e4b-it-qat", provider: ollama, tier: low}
 batch_thinking: false
 END
 )
@@ -84,6 +85,8 @@ orca status
 ```
 
 The first reply can take a minute while the model loads. `orca status` should then count one request answered on this device. **That's a working setup.**
+
+`orca/batch` always uses a model on this device. With only a `low` model, requests for plain `orca` are refused, because they need the tier `medium`. See [Letting Orca choose](apps.md#letting-orca-choose) to add more models.
 
 ## 6. Connect Claude Code (optional)
 
@@ -122,8 +125,8 @@ These settings last only for that command. Plain `claude` still connects directl
 | `command not found: orca` | Use `~/go/bin/orca`, or see step 3 |
 | `command not found: go` or `ollama` | Open a new Terminal window. If that doesn't help, install it again |
 | `address already in use` | Orca is already running in another window. If it isn't, add `port: 4142` to `orca.yaml`, and use that port in your apps |
-| `connection refused` in a reply that starts with `local model unavailable` | Open the Ollama app |
-| `model ... not found` | Run `ollama list`, and copy the exact name into `orca.yaml` |
+| `local model unavailable: Ollama doesn't answer` | Open the Ollama app |
+| `model ... not found` in Orca's log | Run `ollama list`, and copy the exact name into `orca.yaml` |
 | `missing or unknown Orca key` | Every app needs a key once you have created one. With `curl`, add `-H "X-Orca-Key: $(cat ~/.orca-claude-code-key)"` |
 | `prompt is too long` | Ollama gives models a shorter context on Macs with less memory. Increase the context length in the Ollama app's settings, which uses more memory, or send shorter prompts |
 | Replies are very slow | Close other large apps, or choose a smaller model |

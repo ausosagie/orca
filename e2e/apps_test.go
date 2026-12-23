@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -45,6 +46,11 @@ func runAppIn(t *testing.T, dir string, env []string, name string, args ...strin
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// realLocalPool returns settings with the model that really runs on this device.
+func realLocalPool() string {
+	return fmt.Sprintf("models: [{name: %q, provider: ollama, tier: low}]\n", *localModel)
 }
 
 func TestClaudeCode(t *testing.T) {
@@ -96,8 +102,8 @@ func TestClaudeCodeWithOpenRouter(t *testing.T) {
 	t.Parallel()
 	requireApp(t, "claude")
 	cloud := startFakeProvider(t)
-	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
-		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5", []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-ollama_url="+ollamaURL)
 	key := orca.createKey(t, "claude-code")
 	home := t.TempDir()
 
@@ -106,8 +112,8 @@ func TestClaudeCodeWithOpenRouter(t *testing.T) {
 		"CLAUDE_CONFIG_DIR=" + filepath.Join(home, "claude"),
 		"ANTHROPIC_AUTH_TOKEN=" + key,
 		"ANTHROPIC_BASE_URL=" + orca.address,
-		"ANTHROPIC_MODEL=fake/model",
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL=fake/model",
+		"ANTHROPIC_MODEL=orca/medium",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL=orca/medium",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", // no update checks or usage reports
 	}, "claude", "-p", "Reply with only the word OK.")
 	if err != nil {
@@ -131,8 +137,8 @@ func TestAntigravityCLI(t *testing.T) {
 	t.Parallel()
 	requireApp(t, "agy")
 	cloud := startFakeProvider(t)
-	orca := startOrca(t, []string{"GEMINI_API_KEY=provider-key"},
-		"-gemini_url="+cloud.url, "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	orca := startOrcaWithSettings(t, planPool+"monthly_limit: 5", []string{"GEMINI_API_KEY=provider-key"},
+		"-gemini_url="+cloud.url, "-ollama_url="+ollamaURL)
 	key := orca.createKey(t, "antigravity")
 	home := t.TempDir()
 	dir := filepath.Join(home, ".gemini", "antigravity-cli")
@@ -186,8 +192,8 @@ func TestAntigravityCLIWithOpenRouter(t *testing.T) {
 		}
 		return call
 	}
-	orca := startOrca(t, []string{"OPENROUTER_API_KEY=provider-key"},
-		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+ollamaURL)
+	orca := startOrcaWithSettings(t, mixedPool+"monthly_limit: 5", []string{"OPENROUTER_API_KEY=provider-key"},
+		"-openrouter_url="+cloud.url, "-ollama_url="+ollamaURL)
 	key := orca.createKey(t, "antigravity")
 	dir := filepath.Join(home, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -228,8 +234,8 @@ func TestAntigravityCLIPlans(t *testing.T) {
 	t.Parallel()
 	requireApp(t, "agy")
 	google, cloud := startFakeProvider(t), startFakeProvider(t)
-	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}, "-gemini_url="+google.url, "-plan_model=gemini-4-hydrogen",
-		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+cloud.url, "-batch_model=fake:latest", "-max_wait=0s")
+	orca := startOrcaWithSettings(t, planPool+"monthly_limit: 5", []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"},
+		"-gemini_url="+google.url, "-openrouter_url="+cloud.url, "-ollama_url="+cloud.url)
 	key := orca.createKey(t, "antigravity")
 	home := newOrcaAutoHome(t)
 	for _, step := range []struct {
@@ -281,8 +287,8 @@ func TestAntigravityCLIScriptCannotPlan(t *testing.T) {
 			"Script": `r = await agent("` + prompt + `", {"type": "string"})`, "WaitMsBeforeAsync": 1000, "Description": "Test",
 		})
 	}
-	orca := startOrca(t, []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"}, "-gemini_url="+google.url, "-plan_model=gemini-4-hydrogen",
-		"-openrouter_url="+cloud.url, "-openrouter_models=fake/model", "-monthly_limit=5", "-ollama_url="+cloud.url, "-batch_model=fake:latest", "-max_wait=0s")
+	orca := startOrcaWithSettings(t, planPool+"monthly_limit: 5", []string{"GEMINI_API_KEY=google-key", "OPENROUTER_API_KEY=provider-key"},
+		"-gemini_url="+google.url, "-openrouter_url="+cloud.url, "-ollama_url="+cloud.url)
 	key := orca.createKey(t, "antigravity")
 	home := newOrcaAutoHome(t)
 
@@ -388,8 +394,8 @@ func TestOpenClawLocalOnly(t *testing.T) {
 	t.Parallel()
 	requireApp(t, "openclaw")
 	cloud := startFakeProvider(t)
-	orca := startOrca(t, []string{"ANTHROPIC_API_KEY=provider-key"},
-		"-anthropic_url="+cloud.url, "-ollama_url="+ollamaURL, "-batch_model="+*localModel)
+	orca := startOrcaWithSettings(t, realLocalPool(), []string{"ANTHROPIC_API_KEY=provider-key"},
+		"-anthropic_url="+cloud.url, "-ollama_url="+ollamaURL)
 	key := orca.createKey(t, "-local_only", "openclaw")
 
 	// The local model really runs here. Its answers vary too much to check, so this
@@ -409,7 +415,7 @@ func TestOpenClawLocalOnly(t *testing.T) {
 		t.Errorf("OpenClaw got a reply from a cloud model with a local-only key:\n%s", out)
 	}
 	// OpenClaw could also fail for reasons of its own.
-	if want := "Refused a cloud model"; !strings.Contains(orca.log.String(), want) {
+	if want := "Refused a request that no model can answer"; !strings.Contains(orca.log.String(), want) {
 		t.Errorf("orca's log has no %q, so OpenClaw failed for another reason:\n%s", want, out)
 	}
 	if n := len(cloud.received()); n != 0 {
@@ -420,7 +426,7 @@ func TestOpenClawLocalOnly(t *testing.T) {
 func TestOllama(t *testing.T) {
 	t.Parallel()
 	requireApp(t, "ollama")
-	orca := startOrca(t, nil, "-ollama_url="+ollamaURL, "-batch_model="+*localModel)
+	orca := startOrcaWithSettings(t, realLocalPool(), nil, "-ollama_url="+ollamaURL)
 	for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
 		status, reply := post(t, orca.address+path, nil, batchRequest)
 		if status != http.StatusOK || !strings.Contains(reply, "OK") {

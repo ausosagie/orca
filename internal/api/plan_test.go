@@ -3,8 +3,11 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ausosagie/orca/internal/router"
 )
 
 // These are messages as the Antigravity CLI sends them.
@@ -79,20 +82,29 @@ func TestIsPlanning(t *testing.T) {
 	}
 }
 
-// startPlanOrca is like startForeignOrca, with a plan model. Google answers "plan"
-// and OpenRouter "cloud", which is the usual choice because no local model is fast
-// enough. google may replace Google's reply.
+// planPool has a model for each kind of work: Google for planning, and OpenRouter for
+// the rest because no local model is fast enough.
+var planPool = []router.Model{
+	{Name: "local", Provider: router.Ollama, Tier: router.TierMedium},
+	{Name: paidModel, Provider: router.OpenRouter, Tier: router.TierMedium},
+	{Name: "gemini-4-neon", Provider: router.Gemini, Tier: router.TierHigh},
+}
+
+// startPlanOrca is like startForeignOrca, with planPool. Google answers "plan" and
+// OpenRouter "cloud". google may replace Google's reply.
 func startPlanOrca(t *testing.T, google http.HandlerFunc, change func(*Options)) autoOrca {
 	t.Helper()
 	orca := startAutoOrca(t, false, func(o *Options) {
 		o.GeminiURL = o.AnthropicURL
 		o.GeminiKey = "google-key"
-		o.PlanModel = "gemini-4-neon"
+		o.Models = planPool
 		o.MaxWait = 0
 		if change != nil {
 			change(o)
 		}
 	})
+	// Much cheaper than Google, so that economy prefers it.
+	orca.cloud.prices = strings.ReplaceAll(paidPrices, `"0.001"`, `"0.0000001"`)
 	orca.replyLocally(streamSaying("local"))
 	if google == nil {
 		google = replyWith(http.StatusOK, "text/event-stream", planStream)
@@ -169,179 +181,128 @@ func TestPlanWithoutStream(t *testing.T) {
 	}
 }
 
-// Any problem with the plan model must leave the user with the usual choice.
-func TestPlanModelFails(t *testing.T) {
+// A plan from a weaker model than the user asked for would look like a good one.
+func TestFailedPlanIsNotDowngraded(t *testing.T) {
 	busy := replyWith(http.StatusServiceUnavailable, "application/json", `{"error":{"code":503,"message":"busy","status":"UNAVAILABLE"}}`)
 	tests := []struct {
 		name       string
 		google     http.HandlerFunc
-		body       string
+		body       string // planTurn if empty
+		local      bool   // use the local-only key
 		change     func(*Options)
+		wantStatus int
+		want       string
 		wantGoogle int // requests
 	}{
-		{name: "error", google: busy, wantGoogle: 1},
-		{name: "refused", google: replyWith(http.StatusBadRequest, "application/json", `{}`), wantGoogle: 1},
-		{name: "unreachable", change: func(o *Options) { o.GeminiURL = mustParseURL(t, "http://127.0.0.1:1") }},
-		{name: "over_limit", body: strings.Replace(contents(planTurn), "1000", "10000000", 1)}, // $150
-		{name: "no_output_limit", body: `{"contents":[` + planTurn + `]}`},
+		{name: "error", google: busy, wantStatus: http.StatusServiceUnavailable, want: "busy", wantGoogle: 1},
+		{name: "unreachable", change: func(o *Options) { o.GeminiURL = mustParseURL(t, "http://127.0.0.1:1") }, wantStatus: http.StatusBadGateway, want: "could not reach"},
+		{name: "over_limit", body: strings.Replace(contents(planTurn), "1000", "10000000", 1), wantStatus: http.StatusPaymentRequired, want: "monthly limit"}, // $150
+		{name: "local_only_app", local: true, wantStatus: http.StatusForbidden, want: "local-only"},
+		{name: "no_model", change: func(o *Options) { o.Models = planPool[:2] }, wantStatus: http.StatusBadRequest, want: "no model of tier high"},
+		{name: "no_google_key", change: func(o *Options) { o.GeminiKey = "" }, wantStatus: http.StatusForbidden, want: "GEMINI_API_KEY"},
+		{name: "no_limit", change: func(o *Options) { o.Ledger = nil }, wantStatus: http.StatusForbidden, want: "monthly_limit"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			orca := startPlanOrca(t, test.google, test.change)
-			body := test.body
-			if body == "" {
-				body = contents(planTurn)
-			}
-			resp, reply := orca.postGemini(t, foreignPath("orca/auto"), orca.openKey, body)
-			if got := said(resp, reply); got != "cloud" {
-				t.Errorf("Reply says %q, want cloud", got)
-			}
-			google := 0
-			for _, req := range orca.cloud.received() {
-				if strings.HasPrefix(req.uri, "/v1beta/") {
-					google++
-				}
-			}
-			if google != test.wantGoogle {
-				t.Errorf("Google received %d requests, want %d", google, test.wantGoogle)
-			}
-			orca.waitForSpending(t, 0.25)
-			if logs := orca.logs.String(); !strings.Contains(logs, "Model failed, so another one gets the request") {
-				t.Errorf("Log = %q, want it to say that the plan model failed", logs)
-			}
-		})
-	}
-}
-
-func TestPlanModelIsNotUsed(t *testing.T) {
-	tests := []struct {
-		name   string
-		model  string // orca/auto if empty
-		body   string // planTurn if empty
-		local  bool   // use the local-only key
-		noKey  bool   // send no Orca key
-		change func(*Options)
-		want   string
-	}{
-		{name: "work", body: contents(workTurn), want: "cloud"},
-		{name: "local_only_app", local: true, want: "local"},
-		{name: "batch", model: "orca/batch", want: "local"},
-		{name: "model_chosen_by_name", model: paidModel, want: "cloud"},
-		{name: "no_plan_model", change: func(o *Options) { o.PlanModel = "" }, want: "cloud"},
-		{name: "no_google_key", change: func(o *Options) { o.GeminiKey = "" }, want: "cloud"},
-		{name: "no_limit", change: func(o *Options) { o.Ledger = nil }, want: "local"},
-		{name: "no_app_keys", noKey: true, change: func(o *Options) { o.Keys = newKeyStore(t) }, want: "local"},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			orca := startPlanOrca(t, nil, test.change)
-			model, body, key := test.model, test.body, orca.openKey
-			if model == "" {
-				model = "orca/auto"
-			}
+			orca.replyLocally(func(http.ResponseWriter, *http.Request) { t.Error("Ollama received a request, want none") })
+			body, key := test.body, orca.openKey
 			if body == "" {
 				body = contents(planTurn)
 			}
 			if test.local {
 				key = orca.localKey
 			}
-			if test.noKey {
-				key = ""
+			resp, reply := orca.postGemini(t, foreignPath("orca/auto"), key, body)
+			if resp.StatusCode != test.wantStatus || !strings.Contains(reply, test.want) {
+				t.Errorf("Reply = %d %s, want %d and %q", resp.StatusCode, reply, test.wantStatus, test.want)
 			}
-			resp, reply := orca.postGemini(t, foreignPath(model), key, body)
-			if got := said(resp, reply); got != test.want {
-				t.Errorf("Reply says %q, want %s", got, test.want)
-			}
+			google := 0
 			for _, req := range orca.cloud.received() {
-				if strings.HasPrefix(req.uri, "/v1beta/") || test.want == "local" {
-					t.Errorf("A cloud provider received a request for %s, want none", req.uri)
+				if !strings.HasPrefix(req.uri, "/v1beta/") {
+					t.Errorf("OpenRouter received a request for %s, want none", req.uri)
+					continue
 				}
+				google++
 			}
-			if logs := orca.logs.String(); strings.Contains(logs, "plan_model=") {
-				t.Errorf("Log = %q, want no plan model in it", logs)
+			if google != test.wantGoogle {
+				t.Errorf("Google received %d requests, want %d", google, test.wantGoogle)
 			}
 		})
 	}
 }
 
-func TestPlanWithOpenRouterModel(t *testing.T) {
-	const planner = "maker/planner"
-	orca := startPlanOrca(t, nil, func(o *Options) {
-		o.OpenRouterModels = []string{paidModel, planner}
-		o.PlanModel = planner
-		o.GeminiKey = ""
-	})
-	// The planner is a copy of the other model.
-	list := strings.TrimSuffix(strings.TrimSpace(paidPrices), "]}")
-	entry := strings.TrimPrefix(list, `{"data":[`)
-	orca.cloud.prices = list + "," + strings.Replace(entry, paidModel, planner, 1) + "]}"
-	broken := false // set between requests
-	orca.cloud.handle = func(w http.ResponseWriter, r *http.Request) {
-		requests := orca.cloud.received()
-		text := "cloud"
-		if strings.Contains(requests[len(requests)-1].body, `"model":"`+planner+`"`) {
-			if broken {
-				http.Error(w, "{}", http.StatusServiceUnavailable)
-				return
+// Only /plan without a tier raises it.
+func TestWorkIsNotPlanning(t *testing.T) {
+	tests := []struct {
+		name  string
+		model string
+		body  string
+		want  string
+	}{
+		{name: "work", model: "orca/auto", body: contents(workTurn), want: "cloud"},
+		{name: "batch", model: "orca/batch", body: contents(planTurn), want: "local"},
+		{name: "tier_chosen_by_name", model: "orca/medium", body: contents(planTurn), want: "cloud"},
+		{name: "model_chosen_by_name", model: paidModel, body: contents(planTurn), want: "cloud"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			orca := startPlanOrca(t, nil, nil)
+			resp, reply := orca.postGemini(t, foreignPath(test.model), orca.openKey, test.body)
+			if got := said(resp, reply); got != test.want {
+				t.Errorf("Reply says %q, want %s", got, test.want)
 			}
-			text = "plan"
-		}
-		streamSaying(text)(w, r)
-	}
-	ask := func(messages ...string) string {
-		resp, reply := orca.postGemini(t, foreignPath("orca/auto"), orca.openKey, contents(messages...))
-		return said(resp, reply)
-	}
-	if got := ask(planTurn); got != "plan" {
-		t.Errorf("Reply to a plan says %q, want plan", got)
-	}
-	if got := ask(planTurn, replyTurn, approvedTurn); got != "cloud" {
-		t.Errorf("Reply after approval says %q, want cloud", got)
-	}
-	broken = true
-	if got := ask(planTurn); got != "cloud" {
-		t.Errorf("With a broken plan model, reply says %q, want cloud", got)
-	}
-	records := waitForRecords(t, orca.usageDir, 4)
-	for i, want := range []string{planner, paidModel, planner, paidModel} {
-		if records[i].Requested != "orca/auto" || records[i].Model != want {
-			t.Errorf("Record %d = %+v, want orca/auto sent to %s", i, records[i], want)
-		}
+		})
 	}
 }
 
-// The Google key and a limit are enough, so plans can leave the device even if all
-// other work stays on it.
-func TestPlanWithoutOpenRouter(t *testing.T) {
+// An app may need more than planning does.
+func TestPlanningNeverLowersTheTier(t *testing.T) {
 	orca := startPlanOrca(t, nil, func(o *Options) {
-		o.OpenRouterKey = ""
-		o.OpenRouterModels = nil
+		o.Apps = map[string]router.Preference{"open": {Tier: router.TierMax}}
 	})
-	for _, step := range []struct{ name, body, want string }{
-		{name: "plan", body: contents(planTurn), want: "plan"},
-		{name: "work", body: contents(workTurn), want: "local"},
-	} {
-		resp, reply := orca.postGemini(t, foreignPath("orca/auto"), orca.openKey, step.body)
-		if got := said(resp, reply); got != step.want {
-			t.Errorf("%s: reply says %q, want %s", step.name, got, step.want)
-		}
-	}
-	if n := len(orca.cloud.received()); n != 1 {
-		t.Errorf("Google received %d requests, want 1", n)
+	resp, reply := orca.postGemini(t, foreignPath("orca"), orca.openKey, contents(planTurn))
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(reply, "tier max") {
+		t.Errorf("Reply = %d %s, want %d because there is no model of tier max", resp.StatusCode, reply, http.StatusBadRequest)
 	}
 }
 
-// Asking a model that just failed again would waste time, and maybe money.
-func TestFailedPlanModelIsTriedOnce(t *testing.T) {
-	orca := startPlanOrca(t, nil, func(o *Options) { o.PlanModel = paidModel })
-	orca.cloud.handle = replyWith(http.StatusServiceUnavailable, "application/json", `{"error":{"message":"busy"}}`)
-	resp, reply := orca.postGemini(t, foreignPath("orca/auto"), orca.openKey, contents(planTurn))
-	if got := said(resp, reply); got != "local" {
-		t.Errorf("Reply says %q, want local", got)
+// The next model for a plan can need a translation although the first one didn't.
+func TestPlanFallsBackWithinItsTier(t *testing.T) {
+	orca := startPlanOrca(t, replyWith(http.StatusServiceUnavailable, "application/json", `{}`), func(o *Options) {
+		o.Models = []router.Model{
+			{Name: "gemini-4-neon", Provider: router.Gemini, Tier: router.TierHigh},
+			{Name: paidModel, Provider: router.OpenRouter, Tier: router.TierHigh},
+		}
+	})
+	orca.cloud.prices = paidPrices // more expensive than Google
+	resp, reply := orca.postGemini(t, foreignPath("orca"), orca.openKey, contents(planTurn))
+	if got := said(resp, reply); got != "cloud" {
+		t.Errorf("Reply says %q, want cloud", got)
 	}
-	if n := len(orca.cloud.received()); n != 1 {
-		t.Errorf("OpenRouter received %d requests, want 1", n)
+	var uris []string
+	for _, req := range orca.cloud.received() {
+		uris = append(uris, req.uri)
+	}
+	if want := []string{geminiPath, "/v1/messages"}; !slices.Equal(uris, want) {
+		t.Errorf("Providers received requests for %q, want %q", uris, want)
+	}
+}
+
+// Google can take requests that can't be translated for the others.
+func TestUntranslatableRequest(t *testing.T) {
+	body := strings.Replace(contents(workTurn, toolCallTurn, toolResultTurn), `"id":"c1","response"`, `"id":"c1","scheduling":"PRIVATE","response"`, 1)
+	orca := startPlanOrca(t, nil, nil)
+	resp, reply := orca.postGemini(t, foreignPath("orca"), orca.openKey, body)
+	if got := said(resp, reply); got != "plan" {
+		t.Errorf("Reply says %q, want plan from Google", got)
+	}
+	if resp, reply := orca.postGemini(t, foreignPath("orca"), orca.localKey, body); resp.StatusCode != http.StatusBadRequest || !strings.Contains(reply, "scheduling") {
+		t.Errorf("With a local-only key: reply = %d %s, want %d and why it can't be translated", resp.StatusCode, reply, http.StatusBadRequest)
+	}
+	if strings.Contains(orca.logs.String(), "PRIVATE") {
+		t.Errorf("Log = %s, want nothing from the request in it", orca.logs)
 	}
 }

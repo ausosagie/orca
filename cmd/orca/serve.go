@@ -5,7 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,8 +22,7 @@ import (
 	"github.com/ausosagie/orca/internal/api"
 	"github.com/ausosagie/orca/internal/config"
 	"github.com/ausosagie/orca/internal/keys"
-	"github.com/ausosagie/orca/internal/ollama"
-	"github.com/ausosagie/orca/internal/prices"
+	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/spending"
 	"github.com/ausosagie/orca/internal/usage"
 )
@@ -33,14 +35,12 @@ func serve(args []string) error {
 	anthropicURL := flags.String("anthropic_url", "https://api.anthropic.com", "Anthropic API address")
 	ollamaURL := flags.String("ollama_url", "http://localhost:11434", "Ollama address")
 	lmstudioURL := flags.String("lmstudio_url", "", "LM Studio address, such as http://localhost:1234 (uses LM Studio instead of Ollama, but not for local-only apps, because it may run models on a linked device)")
-	batchModel := flags.String("batch_model", "llama3.1:latest", "local model that serves orca/batch")
-	batchThinking := flags.Bool("batch_thinking", true, "let the batch model think before it answers; false applies only to requests that don't use tools")
+	strategyName := flags.String("strategy", string(router.Economy), "what matters most when several models can answer: economy, local or quality")
+	batchThinking := flags.Bool("batch_thinking", true, "let local models think before they answer; false applies only to requests that don't use tools")
 	forwardLogin := flags.Bool("forward_claude_login", false, "pass Claude Code's own account sign-in to Anthropic")
 	fastModel := flags.String("fast_model", "", "local model for Claude Code's small side requests (default: send them to Claude)")
 	openRouterURL := flags.String("openrouter_url", "https://openrouter.ai/api", "OpenRouter API address")
-	openRouterModels := flags.String("openrouter_models", "", "OpenRouter models that apps may use, separated by commas; orca/auto uses the first (default: none)")
 	geminiURL := flags.String("gemini_url", "https://generativelanguage.googleapis.com", "Gemini API address")
-	planModel := flags.String("plan_model", "", "model that orca/auto uses while the Antigravity CLI plans, a Gemini model or one of openrouter_models (default: the usual choice)")
 	monthlyLimit := flags.Float64(limitFlag, 0, "most that Orca's own API keys may spend in a month (UTC), in US dollars (default: nothing)")
 	monthlyLimitPerApp := flags.Float64(appLimitFlag, 0, "most that each app may spend of "+limitFlag+" (default: all of it)")
 	maxWait := flags.Duration("max_wait", 15*time.Second, "longest wait for a local model before a cloud model answers instead")
@@ -56,8 +56,13 @@ func serve(args []string) error {
 	if err := checkConfigDir(*configDir); err != nil {
 		return err
 	}
-	if err := config.Apply(flags, settingsPath(*configDir)); err != nil {
+	settings, err := config.Apply(flags, settingsPath(*configDir))
+	if err != nil {
 		return err
+	}
+	strategy, err := router.ParseStrategy(*strategyName)
+	if err != nil {
+		return fmt.Errorf("invalid -strategy: %w", err)
 	}
 
 	anthropicAddress, err := parseCloudURL(*anthropicURL)
@@ -84,31 +89,21 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	cloudModels, err := parseOpenRouterModels(*openRouterModels)
-	if err != nil {
-		return fmt.Errorf("invalid -openrouter_models: %w", err)
-	}
-	if err := checkPlanModel(*planModel, cloudModels); err != nil {
-		return err
-	}
 	limits, err := spendingLimits(flags, *monthlyLimit, *monthlyLimitPerApp)
 	if err != nil {
 		return err
 	}
 	ollamaSet := false
-	batchSet := false
-	flags.Visit(func(f *flag.Flag) {
-		ollamaSet = ollamaSet || f.Name == "ollama_url"
-		batchSet = batchSet || f.Name == "batch_model"
-	})
+	flags.Visit(func(f *flag.Flag) { ollamaSet = ollamaSet || f.Name == "ollama_url" })
 	if *lmstudioURL != "" && ollamaSet {
 		return errors.New("set either -ollama_url or -lmstudio_url, not both")
 	}
 
+	pool := settings.Models
+	localProvider := router.Ollama
 	var ollamaAddress, lmstudioAddress *url.URL
-	localProvider := "ollama"
 	if *lmstudioURL != "" {
-		localProvider = "lmstudio"
+		localProvider = router.LMStudio
 		lmstudioAddress, err = parseHTTPURL(*lmstudioURL)
 		if err != nil {
 			return fmt.Errorf("invalid -lmstudio_url: %w", err)
@@ -116,8 +111,8 @@ func serve(args []string) error {
 		if !api.IsThisDevice(lmstudioAddress.Hostname()) {
 			return errors.New("invalid -lmstudio_url: it must be on this device, because prompts are sent to it unencrypted")
 		}
-		if !batchSet || *batchModel == "" {
-			return errors.New("set -batch_model (or batch_model in orca.yaml) when using -lmstudio_url")
+		if pool == nil {
+			return errors.New("set models in orca.yaml when using -lmstudio_url, because LM Studio has no default model")
 		}
 	} else {
 		ollamaAddress, err = parseHTTPURL(*ollamaURL)
@@ -127,11 +122,15 @@ func serve(args []string) error {
 		if !api.IsThisDevice(ollamaAddress.Hostname()) {
 			return errors.New("invalid -ollama_url: it must be on this device, because local-only apps rely on that")
 		}
-		for _, model := range []string{*batchModel, *fastModel} {
-			if ollama.IsCloudModel(model) {
-				return fmt.Errorf("%q runs on Ollama's cloud service, choose a model that runs on this device", model)
-			}
+		if pool == nil {
+			pool = defaultPool
 		}
+		if err := checkOllamaModel(*fastModel); err != nil {
+			return fmt.Errorf("invalid -fast_model: %w", err)
+		}
+	}
+	if err := checkPool(pool, localProvider); err != nil {
+		return fmt.Errorf("%s has an invalid value for models: %w", settingsPath(*configDir), err)
 	}
 
 	store, err := openStore(*configDir)
@@ -169,16 +168,16 @@ func serve(args []string) error {
 		AnthropicURL:       anthropicAddress,
 		OllamaURL:          ollamaAddress,
 		LMStudioURL:        lmstudioAddress,
-		BatchModel:         *batchModel,
-		NoBatchThinking:    !*batchThinking,
+		Models:             pool,
+		Strategy:           strategy,
+		Apps:               settings.Apps,
+		NoLocalThinking:    !*batchThinking,
 		Keys:               store,
 		AnthropicKey:       anthropicKey,
-		OpenRouterModels:   cloudModels,
 		OpenRouterURL:      openRouterAddress,
 		OpenRouterKey:      openRouterKey,
 		GeminiURL:          geminiAddress,
 		GeminiKey:          geminiKey,
-		PlanModel:          *planModel,
 		Ledger:             ledger,
 		Usage:              usage.NewLog(usageDir(*configDir)),
 		Logger:             logger,
@@ -189,7 +188,11 @@ func serve(args []string) error {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
+	// Go's HTTP client writes here if a server sends more than its reply, and quotes
+	// it. That could be text from a prompt or a reply.
+	log.SetOutput(io.Discard)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -201,25 +204,25 @@ func serve(args []string) error {
 	go func() {
 		serveErr <- server.Serve(listener)
 	}()
-	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "local_provider", localProvider, "batch_model", *batchModel, "app_keys", len(apps))
-	if localProvider == "lmstudio" {
+	logger.Info("Orca is running", "address", "http://"+listener.Addr().String(), "models", poolText(pool), "strategy", strategy, "app_keys", len(apps))
+	if localProvider == router.LMStudio {
 		logger.Warn("LM Studio may run models on a device linked to this one, so local-only apps can't use it")
 	}
 	if len(apps) == 0 {
 		logger.Warn("There are no app keys, so any program on this device can use Orca", "config_dir", *configDir)
 	}
 
-	if len(cloudModels) > 0 && (openRouterKey == "" || ledger == nil) {
-		logger.Warn("OpenRouter is off, it needs OPENROUTER_API_KEY and " + limitFlag)
+	providerKeys := map[string]string{router.OpenRouter: openRouterKey, router.Gemini: geminiKey}
+	for _, warning := range poolWarnings(pool, providerKeys, ledger != nil) {
+		logger.Warn(warning)
 	}
-	if geminiKey != "" && ledger == nil {
-		logger.Warn("Gemini is off, it needs " + limitFlag)
-	}
-	if needs := planModelNeeds(*planModel, geminiKey, openRouterKey, ledger != nil); needs != "" {
-		logger.Warn("plan_model is off, it needs "+needs, "plan_model", *planModel)
+	for _, name := range slices.Sorted(maps.Keys(settings.Apps)) {
+		if !slices.ContainsFunc(apps, func(app keys.App) bool { return app.Name == name }) {
+			logger.Warn("orca.yaml has settings for an app without a key, check its name with: orca keys list", "app", name)
+		}
 	}
 	if ledger != nil {
-		logger.Info("Orca's own API keys have a spending limit", limitFlag, limits.Total, appLimitFlag, limits.PerApp, "openrouter_models", cloudModels)
+		logger.Info("Orca's own API keys have a spending limit", limitFlag, limits.Total, appLimitFlag, limits.PerApp)
 	}
 
 	// Measuring is slow, so requests are served in the meantime. It ends by
@@ -273,56 +276,6 @@ func spendingLimits(flags *flag.FlagSet, total, perApp float64) (spending.Limits
 
 // maxLimit catches mistyped limits, such as one with a missing decimal point.
 const maxLimit = 10_000
-
-// parseOpenRouterModels splits a list of model names. It refuses names that let
-// OpenRouter pick the model, because the user should know what they pay for.
-func parseOpenRouterModels(list string) ([]string, error) {
-	var models []string
-	for name := range strings.SplitSeq(list, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		author, _, ok := strings.Cut(name, "/")
-		if !ok || author == "" || author == "orca" || strings.ContainsAny(name, "@ ") {
-			return nil, fmt.Errorf("%q is not the full name of an OpenRouter model, such as openai/gpt-5-mini", name)
-		}
-		if author == "openrouter" || strings.HasPrefix(name, "~") {
-			return nil, fmt.Errorf("%q can stand for different models, choose one model", name)
-		}
-		models = append(models, name)
-	}
-	return models, nil
-}
-
-// checkPlanModel returns an error if Orca can't use model for planning. Checking
-// this at the start keeps a mistyped name from being ignored.
-func checkPlanModel(model string, openRouterModels []string) error {
-	if _, ok := prices.GeminiModel(model); ok || model == "" || slices.Contains(openRouterModels, model) {
-		return nil
-	}
-	return fmt.Errorf("invalid -plan_model: %q must be one of openrouter_models, or a Gemini model that Orca knows the price of, such as gemini-4-hydrogen", model)
-}
-
-// planModelNeeds returns what is missing before Orca can use model for planning, or
-// "" if nothing is.
-func planModelNeeds(model, geminiKey, openRouterKey string, hasLimit bool) string {
-	if model == "" {
-		return ""
-	}
-	variable, key := "OPENROUTER_API_KEY", openRouterKey
-	if _, ok := prices.GeminiModel(model); ok {
-		variable, key = "GEMINI_API_KEY", geminiKey
-	}
-	var needs []string
-	if key == "" {
-		needs = append(needs, variable)
-	}
-	if !hasLimit {
-		needs = append(needs, limitFlag)
-	}
-	return strings.Join(needs, " and ")
-}
 
 // Prefixes of the providers' API keys. Google also has keys that start
 // differently.

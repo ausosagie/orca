@@ -1,58 +1,17 @@
-// Package router works out what kind of work a request is, and whether a local
-// model can do it well enough and soon enough.
+// Package router picks the models that may answer a request, and puts them in the
+// order in which to try them.
 package router
 
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
-// Role is the kind of work a request asks for.
-type Role string
-
-// The roles, from most to least demanding.
-const (
-	RolePlan    Role = "plan"    // deep reasoning, such as designing a change
-	RoleExecute Role = "execute" // carrying out work, such as editing code
-	RoleFast    Role = "fast"    // small side tasks, such as naming a session
-	RoleBatch   Role = "batch"   // background work that can wait
-)
-
-// BatchModel is the model name apps use for background work.
-const BatchModel = "orca/batch"
-
-// AutoModel is the model name for requests that leave the choice to Orca.
-const AutoModel = "orca/auto"
-
-// Request describes a request without its content.
-type Request struct {
-	Model    string // the model the app asked for
-	Class    string // Claude Code's label for the request, if it sent one
-	TextOnly bool   // whether it has no tools, images or other extras
-	Tokens   int    // estimated size
-}
-
-// Role returns the kind of work r asks for. Only Claude Code's own label marks a
-// request as RoleFast. An app that asks for a small Claude model gets that
-// model, not a local substitute.
-func (r Request) Role() Role {
-	switch {
-	case r.Model == BatchModel:
-		return RoleBatch
-	case r.Class == "auxiliary":
-		return RoleFast
-	case strings.Contains(r.Model, "opus"), strings.Contains(r.Model, "fable"):
-		return RolePlan
-	default:
-		return RoleExecute
-	}
-}
-
 // LocalModel describes a local model's current state.
 type LocalModel struct {
-	ContextTokens   int
+	ContextTokens   int           // or 0 if not known yet
+	ContextUnknown  bool          // whether it isn't loaded, and may get another context than before
 	TokensPerSecond float64       // prompt reading speed, or 0 if not measured yet
 	LoadTime        time.Duration // time to load the model, or 0 if it is loaded
 	LoadTimeUnknown bool          // whether it isn't loaded, and nobody knows how long that takes
@@ -71,17 +30,12 @@ func (m LocalModel) Wait(tokens int) time.Duration {
 	return m.LoadTime + time.Duration(float64(tokens)/m.TokensPerSecond*float64(time.Second))
 }
 
-// CheckFast returns nil if m should answer a RoleFast request, or an error that
-// says why not.
-func (m LocalModel) CheckFast(r Request, maxWait time.Duration) error {
-	if !r.TextOnly {
-		return errors.New("request has tools, images or other extras")
-	}
-	return m.CheckWait(r.Tokens, maxWait)
-}
-
-// CheckFit returns an error if a prompt is too long for m.
+// CheckFit returns an error if a prompt is too long for m. If ContextUnknown is set,
+// it returns nil, and the caller must check again once the model is loaded.
 func (m LocalModel) CheckFit(tokens int) error {
+	if m.ContextUnknown {
+		return nil
+	}
 	if most := m.MaxPromptTokens(); tokens > most {
 		return fmt.Errorf("prompt is too long: about %d tokens > %d maximum", tokens, most)
 	}

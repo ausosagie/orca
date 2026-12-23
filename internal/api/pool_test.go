@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ausosagie/orca/internal/router"
 	"github.com/ausosagie/orca/internal/usage"
 )
 
@@ -21,7 +22,8 @@ const autoBody = `{"model":"orca/auto","max_tokens":100,"messages":[{"role":"use
 const localReplyText = `{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
 
 // autoOrca is a running Orca that can choose between a fake local model, which
-// reads 500 tokens in a second and holds 1,000, and a fake OpenRouter.
+// reads 500 tokens in a second and holds 1,000, and a fake OpenRouter. The fake Ollama
+// also has the model "slow", which reads 1 token in a second.
 type autoOrca struct {
 	paidOrca
 	usageDir string
@@ -39,7 +41,7 @@ func startAutoOrca(t *testing.T, measure bool, change func(*Options)) autoOrca {
 		// Failed writes mean Orca has gone, which the test notices.
 		switch r.URL.Path {
 		case "/api/ps":
-			io.WriteString(w, `{"models":[{"name":"local:latest","context_length":1000}]}`)
+			io.WriteString(w, `{"models":[{"name":"local:latest","context_length":1000},{"name":"slow:latest","context_length":1000}]}`)
 		case "/api/generate":
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -47,6 +49,10 @@ func startAutoOrca(t *testing.T, measure bool, change func(*Options)) autoOrca {
 			}
 			if strings.Contains(string(body), "num_predict") {
 				orca.measured.Add(1)
+			}
+			if strings.Contains(string(body), `"slow"`) {
+				io.WriteString(w, `{"prompt_eval_count":500,"prompt_eval_duration":500000000000}`)
+				return
 			}
 			io.WriteString(w, `{"prompt_eval_count":500,"prompt_eval_duration":1000000000}`)
 		default:
@@ -72,7 +78,7 @@ func startAutoOrca(t *testing.T, measure bool, change func(*Options)) autoOrca {
 // one makes Orca measure it.
 func (o autoOrca) waitUntilMeasured(t *testing.T) {
 	t.Helper()
-	for start := time.Now(); !strings.Contains(o.logs.String(), "local=first"); time.Sleep(5 * time.Millisecond) {
+	for start := time.Now(); !strings.Contains(o.logs.String(), "/local reason="); time.Sleep(5 * time.Millisecond) {
 		if time.Since(start) > 5*time.Second {
 			t.Fatalf("Orca did not measure the local model within 5s:\n%s", o.logs)
 		}
@@ -152,6 +158,7 @@ func TestAutoKeepsConversationTogether(t *testing.T) {
 }
 
 func TestAutoAvoidsBusyModel(t *testing.T) {
+	t.Parallel()
 	orca := startAutoOrca(t, true, nil)
 	started, release := make(chan struct{}, 10), make(chan struct{})
 	orca.replyLocally(func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +237,7 @@ func TestAutoWithoutCloud(t *testing.T) {
 		{name: "local_only_app", key: func(o autoOrca) string { return o.localKey }},
 		{name: "no_openrouter_key", change: func(o *Options) { o.OpenRouterKey = "" }},
 		{name: "no_limit", change: func(o *Options) { o.Ledger = nil }},
-		{name: "no_models", change: func(o *Options) { o.OpenRouterModels = nil }},
+		{name: "no_models", change: func(o *Options) { o.Models = localPool }},
 		{name: "no_app_keys", change: func(o *Options) { o.Keys = newKeyStore(t) }, key: func(autoOrca) string { return "" }},
 	}
 	for _, test := range tests {
@@ -326,17 +333,6 @@ func TestAutoIsRecorded(t *testing.T) {
 	}
 }
 
-func TestAutoUsesFirstCloudModel(t *testing.T) {
-	orca := startAutoOrca(t, false, func(o *Options) { o.OpenRouterModels = []string{paidModel, "maker/other"} })
-	for _, path := range []string{"/v1/chat/completions", "/v1/messages"} {
-		// A long prompt never goes to the local model.
-		resp, reply := orca.post(t, path, chat(long(1500)))
-		if got, want := resp.Header.Get(destinationHeader), "openrouter/"+paidModel; got != want {
-			t.Errorf("%s: destination = %q, want %q, reply: %d %s", path, got, want, resp.StatusCode, reply)
-		}
-	}
-}
-
 func TestAutoRetriesAfterBrokenErrorReply(t *testing.T) {
 	orca := startAutoOrca(t, true, nil)
 	orca.replyLocally(func(w http.ResponseWriter, r *http.Request) {
@@ -350,6 +346,7 @@ func TestAutoRetriesAfterBrokenErrorReply(t *testing.T) {
 }
 
 func TestAutoWithOllamaStuck(t *testing.T) {
+	t.Parallel()
 	stuck := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
 	defer stuck.Close()
 	orca := startAutoOrca(t, false, func(o *Options) { o.OllamaURL = mustParseURL(t, stuck.URL) })
@@ -370,7 +367,7 @@ func TestAutoFailedMeasurement(t *testing.T) {
 	defer broken.Close()
 	orca := startAutoOrca(t, false, func(o *Options) { o.OllamaURL = mustParseURL(t, broken.URL) })
 	orca.ask(t, autoBody)
-	waitForLog(t, orca.logs, "Could not measure the batch model")
+	waitForLog(t, orca.logs, "Could not measure a local model")
 	before := tries.Load()
 	for range 3 {
 		if got := orca.ask(t, autoBody); got != "cloud" {
@@ -384,7 +381,7 @@ func TestAutoFailedMeasurement(t *testing.T) {
 
 func TestMeasuringAgainAfterFailure(t *testing.T) {
 	ollama := newFakeProvider(t)
-	m := New(Options{AnthropicURL: ollama.url, OllamaURL: ollama.url, BatchModel: "local"}).batch
+	m := New(Options{AnthropicURL: ollama.url, OllamaURL: ollama.url, Models: localPool}).local["local"]
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := m.measure(cancelled); err == nil {
@@ -413,10 +410,11 @@ func TestConversationsAreSafeForConcurrentUse(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 20 {
 		wg.Go(func() {
-			id, _, _ := conversationID(fmt.Sprint(i), []byte(autoBody))
-			c.set(id, localFirst)
-			if use, ok := c.get(id); !ok || use != localFirst {
-				t.Errorf("get = %q, %t, want %q", use, ok, localFirst)
+			id, _, _ := conversationID(nil, fmt.Sprint(i), []byte(autoBody))
+			key := conversationKey{id: id, tier: router.TierLow}
+			c.set(key, testPool[0])
+			if m, ok := c.get(key); !ok || m != testPool[0] {
+				t.Errorf("get = %v, %t, want %v", m, ok, testPool[0])
 			}
 		})
 	}
@@ -433,7 +431,7 @@ func TestEscapingDoesNotGrowRequests(t *testing.T) {
 
 func TestConversationID(t *testing.T) {
 	const first = `{"messages":[{"role":"system","content":"Noon"},{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}`
-	base, continues, ok := conversationID("app", []byte(first))
+	base, continues, ok := conversationID(nil, "app", []byte(first))
 	if !ok || continues {
 		t.Fatalf("conversationID = continues %t, ok %t, want a new conversation", continues, ok)
 	}
@@ -448,13 +446,13 @@ func TestConversationID(t *testing.T) {
 		{name: "other_text", app: "app", body: strings.Replace(first, "Hi", "Hello", 1)},
 	}
 	for _, test := range tests {
-		got, continues, ok := conversationID(test.app, []byte(test.body))
+		got, continues, ok := conversationID(nil, test.app, []byte(test.body))
 		if !ok || (got == base) != test.wantSame || continues != test.wantContinues {
 			t.Errorf("%s: same = %t, continues = %t, ok = %t, want %t, %t, true", test.name, got == base, continues, ok, test.wantSame, test.wantContinues)
 		}
 	}
 	for _, body := range []string{`{}`, `{"messages":[]}`, `{"messages":"x"}`, `{"messages":[{"role":"system","content":"Hi"}]}`} {
-		if _, _, ok := conversationID("app", []byte(body)); ok {
+		if _, _, ok := conversationID(nil, "app", []byte(body)); ok {
 			t.Errorf("conversationID(%s) found a conversation, want none", body)
 		}
 	}
@@ -463,19 +461,20 @@ func TestConversationID(t *testing.T) {
 func TestConversationsAreForgotten(t *testing.T) {
 	var c conversations
 	for i := range maxConversations + 10 {
-		id, _, _ := conversationID(fmt.Sprint(i), []byte(autoBody))
-		c.set(id, localFirst)
+		id, _, _ := conversationID(nil, fmt.Sprint(i), []byte(autoBody))
+		c.set(conversationKey{id: id}, testPool[0])
 	}
-	if n := len(c.uses); n > maxConversations {
+	if n := len(c.models); n > maxConversations {
 		t.Errorf("%d conversations are remembered, want at most %d", n, maxConversations)
 	}
-	id, _, _ := conversationID("old", []byte(autoBody))
-	c.uses[id] = conversation{use: localFirst, last: time.Now().Add(-2 * conversationLife)}
-	if _, ok := c.get(id); ok {
+	id, _, _ := conversationID(nil, "old", []byte(autoBody))
+	key := conversationKey{id: id}
+	c.models[key] = conversation{model: testPool[0], last: time.Now().Add(-2 * conversationLife)}
+	if _, ok := c.get(key); ok {
 		t.Error("An old conversation is still remembered")
 	}
-	c.uses[id] = conversation{use: localFirst, last: time.Now().Add(-conversationLife / 2)}
-	if _, ok := c.get(id); !ok || time.Since(c.uses[id].last) > time.Minute {
-		t.Errorf("found = %t, last used %v ago, want a conversation that was just used", ok, time.Since(c.uses[id].last))
+	c.models[key] = conversation{model: testPool[0], last: time.Now().Add(-conversationLife / 2)}
+	if _, ok := c.get(key); !ok || time.Since(c.models[key].last) > time.Minute {
+		t.Errorf("found = %t, last used %v ago, want a conversation that was just used", ok, time.Since(c.models[key].last))
 	}
 }

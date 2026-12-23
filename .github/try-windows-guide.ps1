@@ -20,10 +20,10 @@ $savedKey = "$HOME\.orca-claude-code-key"
 
 # Step 4, twice: the second time must change nothing.
 Invoke-Expression (Get-Block $guide '$settings =')
-Assert ((Get-Content $configFile)[0] -eq 'batch_model: gemma4:e4b-it-qat') 'orca.yaml is wrong'
+Assert ((Get-Content $configFile)[1] -eq '  - {name: "gemma4:e4b-it-qat", provider: ollama, tier: low}') 'orca.yaml is wrong'
 Add-Content $configFile 'forward_claude_login: true'
 Invoke-Expression (Get-Block $guide '$settings =')
-Assert ((Get-Content $configFile).Count -eq 3) 'the second run changed orca.yaml'
+Assert ((Get-Content $configFile).Count -eq 4) 'the second run changed orca.yaml'
 
 # Step 5
 $orca = Start-Process orca serve -PassThru -RedirectStandardError orca.log

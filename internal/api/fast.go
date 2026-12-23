@@ -124,13 +124,22 @@ type localModel struct {
 	retryAt       time.Time // when to measure again after a failure
 }
 
-// needsMeasuring reports whether the speed is unknown, or the load time if that is
-// needed, and it is time to try. A try can load the model, so one that fails isn't
-// repeated right away.
-func (l *localModel) needsMeasuring(needLoadTime bool) bool {
+// isMeasured reports whether the speed is known, and the load time if that is needed.
+func (l *localModel) isMeasured(needLoadTime bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return (l.speed.tokensPerSecond <= 0 || (needLoadTime && !l.speed.loadTimeKnown)) && !time.Now().Before(l.retryAt)
+	return l.speed.tokensPerSecond > 0 && (!needLoadTime || l.speed.loadTimeKnown)
+}
+
+// needsMeasuring reports whether isMeasured is false and it is time to try. A try can
+// load the model, so one that fails isn't repeated right away.
+func (l *localModel) needsMeasuring(needLoadTime bool) bool {
+	if l.isMeasured(needLoadTime) {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !time.Now().Before(l.retryAt)
 }
 
 const measureRetryDelay = 5 * time.Minute
@@ -174,6 +183,9 @@ func (l *localModel) state(ctx context.Context, busy bool) (m router.LocalModel,
 	}
 	if !loaded {
 		m.LoadTimeUnknown = !speed.loadTimeKnown
+		// Ollama gives it the same context as when it was measured. LM Studio uses the
+		// user's settings, which may have changed.
+		m.ContextUnknown = !l.backend.loadsForRequests()
 		return m, "", nil
 	}
 	if info.contextTokens != m.ContextTokens && l.backend.loadsForRequests() {
@@ -187,6 +199,7 @@ func (l *localModel) state(ctx context.Context, busy bool) (m router.LocalModel,
 // localClient reports a redirect as a failure instead of following it, because the
 // new address might not be on this device.
 var localClient = &http.Client{
+	Transport:     promptTransport,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -198,17 +211,20 @@ type localReply struct {
 
 // answer returns the model's reply to a request. An error means that Claude
 // should answer instead, and says why.
-func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte, busy bool) (*localReply, error) {
+func (f *fastModel) answer(ctx context.Context, body []byte, busy bool) (*localReply, error) {
 	// The prediction can be wrong and a reply can ramble, so the limit also
 	// applies to the complete answer.
 	ctx, cancel := context.WithTimeout(ctx, f.maxWait)
 	defer cancel()
 
+	if !isTextOnly(body) {
+		return nil, errors.New("request has tools, images or other extras")
+	}
 	m, target, err := f.state(ctx, busy)
 	if err != nil {
 		return nil, err
 	}
-	if err := m.CheckFast(req, f.maxWait); err != nil {
+	if err := m.CheckWait(estimatedTokens(body), f.maxWait); err != nil {
 		return nil, err
 	}
 	if target == "" {
@@ -219,8 +235,8 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 			if err != nil {
 				return nil, err
 			}
-			m.ContextTokens = info.contextTokens
-			if err := m.CheckFit(req.Tokens); err != nil {
+			m.ContextTokens, m.ContextUnknown = info.contextTokens, false
+			if err := m.CheckFit(estimatedTokens(body)); err != nil {
 				return nil, err
 			}
 			target = info.id
@@ -238,12 +254,12 @@ func (f *fastModel) answer(ctx context.Context, req router.Request, body []byte,
 	localReq.Header.Set("Content-Type", "application/json")
 	resp, err := localClient.Do(localReq)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(describe(err))
 	}
 	defer resp.Body.Close()
 	replyBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read local reply: %w", err)
+		return nil, fmt.Errorf("read local reply: %s", describe(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The server chooses the text of the status, so only the number is used.

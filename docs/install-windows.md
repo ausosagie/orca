@@ -62,7 +62,7 @@ Change the model name if you chose another one. This creates the settings file, 
 $settings = "$env:LOCALAPPDATA\orca\orca.yaml"
 if (Test-Path $settings) { "You already have $settings" } else {
   New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\orca" | Out-Null
-  'batch_model: gemma4:e4b-it-qat', 'batch_thinking: false' | Set-Content -Encoding ascii $settings
+  'models:', '  - {name: "gemma4:e4b-it-qat", provider: ollama, tier: low}', 'batch_thinking: false' | Set-Content -Encoding ascii $settings
 }
 ```
 
@@ -86,6 +86,8 @@ orca status
 ```
 
 The first reply can take a minute while the model loads. `orca status` should then count one request answered on this device. **That's a working setup.**
+
+`orca/batch` always uses a model on this device. With only a `low` model, requests for plain `orca` are refused, because they need the tier `medium`. See [Letting Orca choose](apps.md#letting-orca-choose) to add more models.
 
 To stop Orca, press Ctrl+C in its window.
 

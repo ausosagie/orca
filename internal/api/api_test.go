@@ -15,7 +15,11 @@ import (
 	"time"
 
 	"github.com/ausosagie/orca/internal/keys"
+	"github.com/ausosagie/orca/internal/router"
 )
+
+// localPool has only the fake model of a fakeProvider.
+var localPool = []router.Model{{Name: "local", Provider: router.Ollama, Tier: router.TierMedium}}
 
 // received is a request that reached a fake provider.
 type received struct {
@@ -109,7 +113,7 @@ func startOrca(t *testing.T, anthropic, ollama *url.URL, forwardLogin bool) stri
 	server := httptest.NewServer(New(Options{
 		AnthropicURL:       anthropic,
 		OllamaURL:          ollama,
-		BatchModel:         "local",
+		Models:             localPool,
 		Keys:               newKeyStore(t),
 		ForwardClaudeLogin: forwardLogin,
 		Logger:             slog.New(slog.DiscardHandler),
@@ -312,8 +316,8 @@ func TestBatchThinking(t *testing.T) {
 				server := httptest.NewServer(New(Options{
 					AnthropicURL:    newFakeProvider(t).url,
 					OllamaURL:       ollama.url,
-					BatchModel:      "local",
-					NoBatchThinking: test.noThinking,
+					Models:          localPool,
+					NoLocalThinking: test.noThinking,
 					Keys:            newKeyStore(t),
 					Logger:          slog.New(slog.DiscardHandler),
 				}))
@@ -390,9 +394,9 @@ func TestInvalidRequests(t *testing.T) {
 			want: "unknown model",
 		},
 		{
-			name: "ollama_name_for_local_model",
+			name: "local_model_outside_the_pool",
 			path: "/v1/messages",
-			body: `{"model":"local"}`,
+			body: `{"model":"local:8b"}`,
 			want: "unknown model",
 		},
 		{
@@ -475,6 +479,7 @@ func TestStreamIsNotDelayed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Creating request: %v", err)
 	}
+	req.Header.Set("X-Api-Key", "secret")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("Response did not start while the provider was still sending: %v", err)

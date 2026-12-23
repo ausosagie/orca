@@ -76,7 +76,7 @@ func configuredPort(configDir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	value, ok := settings["port"]
+	value, ok := settings.Flags["port"]
 	if !ok {
 		return defaultPort, nil
 	}
